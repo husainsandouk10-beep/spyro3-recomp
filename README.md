@@ -1,5 +1,7 @@
 # Spyro: Year of the Dragon — PS1 Static Recompiler (`v0.1.0-alpha`)
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 A ground-up PlayStation 1 static recompiler and native Windows C++20 runtime for **Spyro: Year of the Dragon (NTSC-U Rev 1 / v1.1, `SCUS-94467`)**, built with **zero external library dependencies** (pure Windows 11 SDK + C++20).
 
 > **Legal Notice:** This repository and its releases contain **zero** Sony, Insomniac Games, or Universal copyrighted game assets (no levels, models, textures, music, voices, or ROMs). You must supply your own legally dumped **Spyro: Year of the Dragon (USA, v1.1 / Rev 1)** `.bin` / `.cue` disc image to play.
