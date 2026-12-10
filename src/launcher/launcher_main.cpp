@@ -1028,16 +1028,190 @@ private:
     std::thread worker_;
 };
 
+constexpr const char* kBuildVersion = "v0.1.0-alpha";
+
+void write_stdout_line(const std::string& line) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    const std::string out = line + "\n";
+    DWORD written = 0;
+    WriteFile(h, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+}
+
+int run_headless_prepare(const fs::path& root, const std::string& game_rom, const fs::path& data_dir) {
+    const fs::path out_dir = data_dir.empty() ? root : data_dir;
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+
+    const fs::path target_game_exe = out_dir / "spyro3_game.exe";
+    const fs::path version_marker  = out_dir / "build_version.txt";
+    const fs::path built_game_exe  = root / "build" / "spyro3_game.exe";
+    const fs::path recomp_exe      = root / "build" / "spyro3_recomp.exe";
+    const fs::path gen_dir         = root / "generated";
+    const fs::path gen_manifest    = gen_dir / "scus_94467_manifest.cmake";
+    const fs::path build_ps1       = root / "build.ps1";
+
+    // Skip rebuilding if this exact release version was already built cleanly into {data}.
+    if (fs::exists(target_game_exe) && fs::exists(version_marker)) {
+        std::ifstream vf(version_marker);
+        std::string ver;
+        std::getline(vf, ver);
+        if (trim_ws(ver) == kBuildVersion) {
+            write_stdout_line("progress 1 Already built");
+            return 0;
+        }
+    }
+
+    // Remove stale marker before writing so a cancelled build never looks finished.
+    fs::remove(version_marker, ec);
+
+    if (game_rom.empty() || !fs::exists(game_rom)) {
+        write_stdout_line("wrong-input game Could not open the selected Spyro 3 disc image.");
+        return 2;
+    }
+
+    // Step 1: Ensure spyro3_recomp.exe exists
+    if (!fs::exists(recomp_exe)) {
+        write_stdout_line("progress 0.15 Building static recompiler tool...");
+        const std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + build_ps1.wstring() + L"\"";
+        const int rc = run_command_captured(cmd, root, [](const std::string& l) { write_stdout_line(l); });
+        if (rc != 0 || !fs::exists(recomp_exe)) {
+            write_stdout_line("Missing: Visual Studio 2022 C++ Build Tools (Desktop development with C++).");
+            write_stdout_line("Install them with: winget install Microsoft.VisualStudio.2022.BuildTools --override \"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive\"");
+            return 1;
+        }
+    }
+
+    // Step 2: Verify ROM (SHA-256 of SCUS_944.67 v1.1 + WAD.WAD + SPEECH.STR)
+    write_stdout_line("progress 0.30 Verifying Spyro 3 (USA v1.1) disc image...");
+    {
+        const std::wstring cmd = L"\"" + recomp_exe.wstring() + L"\" verify \"" + utf8_to_wide(game_rom) + L"\"";
+        std::string fail_reason;
+        const int rc = run_command_captured(cmd, root, [&](const std::string& l) {
+            write_stdout_line(l);
+            if (fail_reason.empty() && l.find("FAILED") != std::string::npos) fail_reason = l;
+        });
+        if (rc != 0) {
+            write_stdout_line("wrong-input game Please select Spyro: Year of the Dragon (USA, v1.1 / Rev 1) .bin or .cue (SCUS-94467).");
+            return 2;
+        }
+    }
+
+    // Step 3: Statically recompile SCUS_944.67 -> generated/
+    write_stdout_line("progress 0.50 Recompiling PS1 MIPS code to C++20...");
+    {
+        const std::wstring cmd = L"\"" + recomp_exe.wstring() + L"\" recompile \"" +
+                                 utf8_to_wide(game_rom) + L"\" \"" + gen_dir.wstring() + L"\"";
+        const int rc = run_command_captured(cmd, root, [](const std::string& l) { write_stdout_line(l); });
+        if (rc != 0 || !fs::exists(gen_manifest)) {
+            write_stdout_line("Static recompilation failed while processing SCUS_944.67.");
+            return 3;
+        }
+    }
+
+    // Step 4: Compile native Windows HD game executable
+    write_stdout_line("progress 0.72 Compiling native Direct3D 11 HD game (~25s)...");
+    {
+        const std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + build_ps1.wstring() + L"\" -BuildGame";
+        const int rc = run_command_captured(cmd, root, [](const std::string& l) { write_stdout_line(l); });
+        if (rc != 0 || !fs::exists(built_game_exe)) {
+            write_stdout_line("Missing: Visual Studio 2022 C++ Build Tools (Desktop development with C++).");
+            write_stdout_line("Install them and press Set Up again: https://github.com/husainsandouk10-beep/spyro3-recomp#prerequisites");
+            return 4;
+        }
+    }
+
+    write_stdout_line("progress 0.95 Finalizing native build...");
+    fs::copy_file(built_game_exe, target_game_exe, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        write_stdout_line("Failed to copy spyro3_game.exe into portable data folder.");
+        return 5;
+    }
+
+    std::ofstream vf(version_marker, std::ios::out | std::ios::trunc);
+    vf << kBuildVersion << "\n";
+    vf.close();
+
+    write_stdout_line("progress 1 Build complete!");
+    return 0;
+}
+
+int run_direct_play(const fs::path& root, const std::string& game_rom, const fs::path& data_dir) {
+    fs::path game_exe = (!data_dir.empty() && fs::exists(data_dir / "spyro3_game.exe"))
+        ? (data_dir / "spyro3_game.exe")
+        : (root / "build" / "spyro3_game.exe");
+    if (!fs::exists(game_exe)) {
+        return 1;
+    }
+
+    std::wstring cmd = L"\"" + game_exe.wstring() + L"\"";
+    if (!game_rom.empty()) {
+        cmd += L" \"" + utf8_to_wide(game_rom) + L"\"";
+    }
+    cmd += L" --window";
+    if (!data_dir.empty()) {
+        cmd += L" --data \"" + data_dir.wstring() + L"\"";
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, root.wstring().c_str(), &si, &pi)) {
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 0;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return static_cast<int>(exit_code);
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int) {
+    bool cli_prepare = false;
+    bool cli_play = false;
     std::string initial_rom;
+    fs::path data_dir;
+
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc >= 2 && argv[1][0] != L'-') {
-            initial_rom = wide_to_utf8(argv[1]);
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = wide_to_utf8(argv[i]);
+            if (a == "--prepare") {
+                cli_prepare = true;
+            } else if (a == "--play") {
+                cli_play = true;
+            } else if (a == "--game" && i + 1 < argc) {
+                initial_rom = wide_to_utf8(argv[++i]);
+            } else if (a.rfind("--game=", 0) == 0) {
+                initial_rom = a.substr(7);
+            } else if (a == "--data" && i + 1 < argc) {
+                data_dir = fs::path(argv[++i]);
+            } else if (a.rfind("--data=", 0) == 0) {
+                data_dir = fs::path(utf8_to_wide(a.substr(7)));
+            } else if (!a.empty() && a[0] != '-' && initial_rom.empty()) {
+                initial_rom = a;
+            }
         }
         LocalFree(argv);
+    }
+
+    if (data_dir.empty()) {
+        wchar_t env_buf[MAX_PATH * 2]{};
+        if (GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", env_buf, static_cast<DWORD>(std::size(env_buf))) > 0) {
+            data_dir = fs::path(env_buf);
+        }
+    }
+
+    const fs::path root = detect_project_root();
+    if (cli_prepare) {
+        return run_headless_prepare(root, initial_rom, data_dir);
+    }
+    if (cli_play) {
+        return run_direct_play(root, initial_rom, data_dir);
     }
 
     SpyroLauncherApp app;

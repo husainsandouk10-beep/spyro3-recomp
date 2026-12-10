@@ -150,7 +150,28 @@ static std::string browse_for_rom_dialog() {
 #endif
 
 int main(int argc, char** argv) {
-    const std::filesystem::path cfg_path = "config.ini";
+    // Support RecompLauncher portable data folder (--data <dir> or RECOMPLAUNCHER_DATA env var).
+    std::filesystem::path data_dir;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--data" && i + 1 < argc) {
+            data_dir = argv[i + 1];
+            break;
+        }
+    }
+#ifdef _WIN32
+    if (data_dir.empty()) {
+        char env_buf[MAX_PATH * 2]{};
+        if (GetEnvironmentVariableA("RECOMPLAUNCHER_DATA", env_buf, static_cast<DWORD>(sizeof(env_buf))) > 0) {
+            data_dir = env_buf;
+        }
+    }
+#endif
+    if (!data_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(data_dir, ec);
+    }
+
+    const std::filesystem::path cfg_path = data_dir.empty() ? std::filesystem::path("config.ini") : (data_dir / "config.ini");
     UserConfig user_cfg = load_user_config(cfg_path);
 
     std::string input_path;
@@ -165,7 +186,8 @@ int main(int argc, char** argv) {
     spyro3::u64 max_calls = 5000;
     std::string dump_vram_path;
     std::string dump_disp_path;
-    std::string memcard_path = "saves/spyro3_slot1.mcr";
+    std::string memcard_path = data_dir.empty() ? "saves/spyro3_slot1.mcr" : (data_dir / "saves" / "spyro3_slot1.mcr").string();
+    std::filesystem::path log_dir = data_dir.empty() ? std::filesystem::path("logs") : (data_dir / "logs");
     bool memcard_explicit = false;
     bool disable_memcard = false;
     spyro3::runtime::QaConfig qa_cfg{};
@@ -174,6 +196,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--boot") do_boot = true;
         else if (arg == "--window") { open_window = true; do_boot = true; }
+        else if (arg == "--data" && i + 1 < argc) { ++i; }
         else if (arg == "--trace") trace = true;
         else if (arg == "--trace-audio") trace_audio = true;
         else if (arg == "--auto-start") auto_start = true;
@@ -335,12 +358,21 @@ int main(int argc, char** argv) {
         }
         window.set_hd_mode(user_cfg.hd_mode);
         window.set_widescreen_mode(user_cfg.widescreen);
-        if (user_cfg.fullscreen) {
+        bool start_bigpicture = false;
+#ifdef _WIN32
+        {
+            char mode_buf[64]{};
+            if (GetEnvironmentVariableA("RECOMPLAUNCHER_MODE", mode_buf, static_cast<DWORD>(sizeof(mode_buf))) > 0) {
+                start_bigpicture = (std::string(mode_buf) == "bigpicture");
+            }
+        }
+#endif
+        if (user_cfg.fullscreen || start_bigpicture) {
             window.toggle_fullscreen();
         }
         rt.memory().gpu().set_hw_render_mode(window.hd_mode());
         ctx.gte.set_widescreen(window.widescreen_mode());
-        if (logger.start("logs")) {
+        if (logger.start(log_dir)) {
 #ifdef _WIN32
             g_crash_logger = &logger;
 #endif

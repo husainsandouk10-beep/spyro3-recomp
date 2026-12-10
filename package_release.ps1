@@ -3,6 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $root = $PSScriptRoot
 Set-Location $root
 
@@ -12,7 +13,8 @@ Write-Host "Building clean-room launcher & recompiler..." -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $distDir   = Join-Path $root "dist"
-$stageName = "Spyro3Recomp-$Version-win64"
+# RecompLauncher looks for "Windows" and "x64" in the release filename!
+$stageName = "Spyro3Recomp-$Version-Windows-x64"
 $stageDir  = Join-Path $distDir $stageName
 $zipPath   = Join-Path $distDir "$stageName.zip"
 
@@ -24,6 +26,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "rom") | Out-Null
 
 # Copy ONLY 100% clean-room files (ZERO generated/, ZERO ROMs, ZERO saves/logs/config.ini!)
 Copy-Item (Join-Path $root "Spyro3Launcher.exe") (Join-Path $stageDir "Spyro3Launcher.exe")
+Copy-Item (Join-Path $root "recomplauncher.json") (Join-Path $stageDir "recomplauncher.json")
 Copy-Item (Join-Path $root "build\spyro3_recomp.exe") (Join-Path $stageDir "build\spyro3_recomp.exe")
 Copy-Item (Join-Path $root "CMakeLists.txt") $stageDir
 Copy-Item (Join-Path $root "build.ps1") $stageDir
@@ -39,5 +42,5 @@ Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Opt
 Remove-Item -Recurse -Force $stageDir
 
 Write-Host ""
-Write-Host "Created clean-room release package:" -ForegroundColor Green
+Write-Host "Created clean-room RecompLauncher-compatible release package:" -ForegroundColor Green
 Write-Host "  $zipPath ($(([Math]::Round((Get-Item $zipPath).Length / 1MB, 2))) MB)" -ForegroundColor White

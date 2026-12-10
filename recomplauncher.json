@@ -1,0 +1,78 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "husainsandouk10-beep/spyro3-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Spyro: Year of the Dragon (USA, v1.1 / Rev 1) PS1 disc image (.bin or .cue), serial SCUS-94467.",
+      "formats": [
+        { "type": "file", "extensions": ["bin", "cue", "iso"] }
+      ],
+      "check": {
+        "ids": ["SCUS-94467"]
+      }
+    }
+  ],
+  "prepare": {
+    "program": ["Spyro3Launcher.exe"],
+    "args": ["--prepare", "--game", "{input:game}", "--data", "{data}"],
+    "label": "Recompile Spyro 3 from your PS1 disc",
+    "done": ["{data}/spyro3_game.exe", "{data}/build_version.txt"]
+  },
+  "start": {
+    "program": ["Spyro3Launcher.exe"],
+    "args": ["--play", "--game", "{input:game}", "--data", "{data}"]
+  },
+  "saves": [
+    "{data}/saves"
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": "{data}/config.ini",
+      "game_path": "rom_path",
+      "new": {
+        "hd_mode": "1",
+        "widescreen": "1",
+        "fullscreen": "0"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "group": "Graphics",
+      "help": "Direct3D 11 renders 3D scenes at native HD resolution; Classic uses the authentic PS1 software renderer.",
+      "choices": [
+        { "label": "Direct3D 11 HD", "set": { "hd_mode": "1" } },
+        { "label": "Classic PS1", "set": { "hd_mode": "0" } }
+      ],
+      "defaults": { "hd_mode": "1" }
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect Ratio",
+      "group": "Graphics",
+      "help": "True 16:9 widescreen expands the 3D field of view without stretching.",
+      "choices": [
+        { "label": "16:9 Widescreen", "set": { "widescreen": "1" } },
+        { "label": "4:3 Classic", "set": { "widescreen": "0" } }
+      ],
+      "defaults": { "widescreen": "1" }
+    },
+    {
+      "id": "display_mode",
+      "label": "Display Mode",
+      "group": "Graphics",
+      "help": "Toggle borderless fullscreen or windowed mode (also Alt+Enter / F11 in-game).",
+      "choices": [
+        { "label": "Windowed", "set": { "fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "fullscreen": "1" } }
+      ],
+      "defaults": { "fullscreen": "0" }
+    }
+  ]
+}
