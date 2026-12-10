@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 $vsPath = $null
 $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 if (Test-Path $vswhere) {
-    $vsPath = & $vswhere -latest -property installationPath 2>$null
+    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
 }
 if (-not $vsPath) {
     foreach ($candidate in @(

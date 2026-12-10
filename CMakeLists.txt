@@ -10,6 +10,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
+    # Statically link the MSVC runtime (/MT) so released binaries run on any Windows PC without VC++ Redistributable.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options(/W4 /permissive- /utf-8 /EHsc)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic)

@@ -353,9 +353,20 @@ private:
         rt_.Reset();
     }
 
+    fs::path find_game_exe() const {
+        if (fs::exists(root_ / "spyro3_game.exe")) return root_ / "spyro3_game.exe";
+        if (fs::exists(root_ / "build" / "spyro3_game.exe")) return root_ / "build" / "spyro3_game.exe";
+        return {};
+    }
+
+    fs::path find_recomp_exe() const {
+        if (fs::exists(root_ / "spyro3_recomp.exe")) return root_ / "spyro3_recomp.exe";
+        if (fs::exists(root_ / "build" / "spyro3_recomp.exe")) return root_ / "build" / "spyro3_recomp.exe";
+        return {};
+    }
+
     bool is_game_built() const {
-        return fs::exists(root_ / "build" / "spyro3_game.exe") &&
-               fs::exists(root_ / "generated" / "scus_94467_manifest.cmake");
+        return !find_game_exe().empty();
     }
 
     void append_log(const std::string& line) {
@@ -396,12 +407,12 @@ private:
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
 
-        const fs::path recomp_exe = root_ / "build" / "spyro3_recomp.exe";
-        if (!fs::exists(recomp_exe)) {
+        const fs::path recomp_exe = find_recomp_exe();
+        if (recomp_exe.empty()) {
             // Recompiler isn't built yet — mark as ready to verify during Build & Play!
             std::lock_guard<std::mutex> lk(mu_);
             rom_status_ = RomStatus::Verified;
-            rom_msg_ = "ROM selected (will verify SHA-256 during Build & Play)";
+            rom_msg_ = "ROM selected (will verify SHA-256 on launch)";
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -452,32 +463,39 @@ private:
                 if (hwnd_) PostMessageW(hwnd_, WM_APP_STATE_UPDATE, 0, 0);
             };
 
-            const fs::path recomp_exe   = root_ / "build" / "spyro3_recomp.exe";
-            const fs::path game_exe     = root_ / "build" / "spyro3_game.exe";
+            fs::path recomp_exe         = find_recomp_exe();
+            fs::path game_exe           = find_game_exe();
             const fs::path gen_manifest = root_ / "generated" / "scus_94467_manifest.cmake";
             const fs::path build_ps1    = root_ / "build.ps1";
+            const bool has_source_tree  = fs::exists(build_ps1) && fs::exists(root_ / "CMakeLists.txt");
 
-            const bool need_recomp = force_rebuild || !fs::exists(recomp_exe);
-            const bool need_gen    = force_rebuild || !fs::exists(gen_manifest);
-            const bool need_game   = force_rebuild || need_gen || !fs::exists(game_exe);
+            if (force_rebuild && !has_source_tree) {
+                fail("Rebuild is only available in a source checkout; this portable release is already pre-built!");
+                return;
+            }
 
-            // Step 1: Build spyro3_recomp.exe if needed
+            const bool need_recomp = (force_rebuild || recomp_exe.empty()) && has_source_tree;
+            const bool need_gen    = (force_rebuild || (game_exe.empty() && !fs::exists(gen_manifest))) && has_source_tree;
+            const bool need_game   = (force_rebuild || game_exe.empty()) && has_source_tree;
+
+            // Step 1: Build spyro3_recomp.exe if needed (source builds only)
             if (need_recomp) {
                 set_status("Step 1/4: Building static recompiler tool...", 0.15f);
                 append_log("--- [1/4] Building spyro3_recomp.exe ---");
                 const std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" +
                                          build_ps1.wstring() + L"\"";
                 const int rc = run_command_captured(cmd, root_, [&](const std::string& l) { append_log(l); });
-                if (rc != 0 || !fs::exists(recomp_exe)) {
+                recomp_exe = find_recomp_exe();
+                if (rc != 0 || recomp_exe.empty()) {
                     fail("Failed to build recompiler (is Visual Studio 2022 C++ Build Tools installed?).");
                     return;
                 }
             }
 
-            // Step 2: Verify ROM
-            if (need_gen || rom_status_ != RomStatus::Verified) {
-                set_status("Step 2/4: Verifying Spyro 3 disc image (SHA-256)...", 0.30f);
-                append_log("--- [2/4] Verifying ROM ---");
+            // Step 2: Verify ROM (instant SHA-256 check whenever spyro3_recomp.exe is present)
+            if (!recomp_exe.empty() && (need_gen || rom_status_ != RomStatus::Verified)) {
+                set_status("Verifying Spyro 3 disc image (SHA-256)...", 0.30f);
+                append_log("--- Verifying ROM ---");
                 const std::wstring cmd = L"\"" + recomp_exe.wstring() + L"\" verify \"" + utf8_to_wide(rom) + L"\"";
                 const int rc = run_command_captured(cmd, root_, [&](const std::string& l) { append_log(l); });
                 if (rc != 0) {
@@ -494,7 +512,7 @@ private:
                 rom_msg_ = "Verified: Spyro: Year of the Dragon (USA v1.1 / SCUS_944.67)";
             }
 
-            // Step 3: Recompile SCUS_944.67 -> generated/
+            // Step 3: Recompile SCUS_944.67 -> generated/ if building from source
             if (need_gen) {
                 set_status("Step 3/4: Recompiling PS1 MIPS code to C++20...", 0.52f);
                 append_log("--- [3/4] Statically recompiling SCUS_944.67 ---");
@@ -507,18 +525,24 @@ private:
                 }
             }
 
-            // Step 4: Compile spyro3_game.exe
+            // Step 4: Compile spyro3_game.exe if building from source
             if (need_game) {
                 set_status("Step 4/4: Compiling native Windows HD game (~20-30s)...", 0.78f);
                 append_log("--- [4/4] Compiling spyro3_game.exe ---");
                 const std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" +
                                          build_ps1.wstring() + L"\" -BuildGame";
                 const int rc = run_command_captured(cmd, root_, [&](const std::string& l) { append_log(l); });
-                if (rc != 0 || !fs::exists(game_exe)) {
+                game_exe = find_game_exe();
+                if (rc != 0 || game_exe.empty()) {
                     fail("Native compilation failed. Check log output above.");
                     return;
                 }
                 append_log("Build complete! Native Spyro 3 HD executable is ready.");
+            }
+
+            if (game_exe.empty()) {
+                fail("spyro3_game.exe not found in the application folder.");
+                return;
             }
 
             // Step 5: Launch Spyro 3!
@@ -1137,10 +1161,11 @@ int run_headless_prepare(const fs::path& root, const std::string& game_rom, cons
 }
 
 int run_direct_play(const fs::path& root, const std::string& game_rom, const fs::path& data_dir) {
-    fs::path game_exe = (!data_dir.empty() && fs::exists(data_dir / "spyro3_game.exe"))
-        ? (data_dir / "spyro3_game.exe")
-        : (root / "build" / "spyro3_game.exe");
-    if (!fs::exists(game_exe)) {
+    fs::path game_exe;
+    if (!data_dir.empty() && fs::exists(data_dir / "spyro3_game.exe")) game_exe = data_dir / "spyro3_game.exe";
+    else if (fs::exists(root / "spyro3_game.exe")) game_exe = root / "spyro3_game.exe";
+    else if (fs::exists(root / "build" / "spyro3_game.exe")) game_exe = root / "build" / "spyro3_game.exe";
+    if (game_exe.empty()) {
         return 1;
     }
 

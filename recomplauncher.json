@@ -14,15 +14,9 @@
       }
     }
   ],
-  "prepare": {
-    "program": ["Spyro3Launcher.exe"],
-    "args": ["--prepare", "--game", "{input:game}", "--data", "{data}"],
-    "label": "Recompile Spyro 3 from your PS1 disc",
-    "done": ["{data}/spyro3_game.exe", "{data}/build_version.txt"]
-  },
   "start": {
-    "program": ["Spyro3Launcher.exe"],
-    "args": ["--play", "--game", "{input:game}", "--data", "{data}"]
+    "program": ["spyro3_game.exe", "build/spyro3_game.exe"],
+    "args": ["{input:game}", "--window", "--data", "{data}"]
   },
   "saves": [
     "{data}/saves"
