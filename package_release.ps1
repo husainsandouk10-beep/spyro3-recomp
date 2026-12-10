@@ -37,7 +37,20 @@ Copy-Item (Join-Path $root "README.md") $stageDir
 Copy-Item (Join-Path $root "LICENSE") $stageDir
 Copy-Item (Join-Path $root "rom\PUT_SPYRO3_ROM_HERE.txt") (Join-Path $stageDir "rom\")
 
-Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+# Pack files directly at the top of the zip with POSIX '/' separators (no outer wrapper folder)
+# so RecompLauncher finds recomplauncher.json and spyro3_game.exe directly at the zip root!
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    $baseLen = $stageDir.TrimEnd('\', '/').Length + 1
+    Get-ChildItem -Path $stageDir -Recurse -File | ForEach-Object {
+        $entryName = $_.FullName.Substring($baseLen).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+} finally {
+    $zip.Dispose()
+}
 Remove-Item -Recurse -Force $stageDir
 
 Write-Host ""
