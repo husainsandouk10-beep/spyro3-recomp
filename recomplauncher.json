@@ -1,31 +1,62 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
+  "name": "Spyro: Year of the Dragon Recomp",
   "repo": "husainsandouk10-beep/spyro3-recomp",
   "inputs": [
     {
       "id": "game",
-      "label": "Spyro: Year of the Dragon (USA, v1.1 / Rev 1) PS1 disc image (.bin or .cue), serial SCUS-94467.",
+      "role": "game",
+      "label": "Spyro: Year of the Dragon (USA, v1.1 / Rev 1) PS1 disc image (.bin, .cue, or .iso), serial SCUS-94467.",
+      "help": "Needs the USA Rev 1 (v1.1 / Greatest Hits) PlayStation 1 disc containing SCUS_944.67.",
       "formats": [
         { "type": "file", "extensions": ["bin", "cue", "iso"] }
       ],
       "check": {
-        "ids": ["SCUS-94467"]
+        "ids": ["SCUS-94467"],
+        "iso9660": "SCUS_944.67"
       }
     }
   ],
   "start": {
-    "program": ["spyro3_game.exe", "build/spyro3_game.exe"],
-    "args": ["{input:game}", "--window", "--data", "{data}"]
+    "program": ["spyro3_game.exe"],
+    "args": ["--game", "{input:game}", "--window", "--data", "{data}"]
   },
   "saves": [
     "{data}/saves"
   ],
+  "folders": {
+    "saves": [
+      { "path": "{data}/saves" }
+    ],
+    "logs": [
+      { "path": "{data}/logs" }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "help": "PS1 Memory Card (.mcr) save files.",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "help": "Session logs and F12 bug screenshots.",
+      "open": "logs"
+    }
+  ],
+  "exit_codes": {
+    "1": "Could not load your Spyro: Year of the Dragon (USA v1.1 / SCUS-94467) disc image. Pick it again on the game's page."
+  },
   "config": [
     {
       "id": "main",
       "format": "ini",
-      "file": "{data}/config.ini",
+      "file": [
+        { "path": "{data}/config.ini" }
+      ],
       "game_path": "rom_path",
       "new": {
         "hd_mode": "1",
@@ -68,5 +99,17 @@
       ],
       "defaults": { "fullscreen": "0" }
     }
-  ]
+  ],
+  "looks": {
+    "graphics": "d3d11",
+    "lines": 240
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d11": "11.0"
+      }
+    }
+  }
 }
