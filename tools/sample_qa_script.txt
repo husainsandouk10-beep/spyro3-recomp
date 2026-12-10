@@ -1,0 +1,27 @@
+# Sample Spyro 3 Headless QA Input Script
+# Usage:
+#   build\spyro3_game.exe "<path-to-spyro3.bin>" --qa-script tools\sample_qa_script.txt --qa-out qa_script_out
+#
+# Commands:
+#   WARP <level_id>
+#   WAIT_GAMEPLAY [timeout_vblanks]
+#   INPUT <frames> <buttons_or_NONE> [lx ly rx ry]
+#   SNAP <name>
+#   CHECK_MOVED <label>
+#   PAUSE_TEST
+
+SNAP sunrise_spawn
+INPUT 45 UP 128 0
+INPUT 20 UP+CROSS 128 0
+INPUT 30 SQUARE+RIGHT 255 32
+CHECK_MOVED sunrise_after_run
+SNAP sunrise_after_run
+PAUSE_TEST
+
+WARP 11
+WAIT_GAMEPLAY 2400
+SNAP sunny_villa_spawn
+INPUT 60 UP 128 0
+INPUT 25 CIRCLE 128 64
+CHECK_MOVED sunny_villa_after_run
+SNAP sunny_villa_after_run

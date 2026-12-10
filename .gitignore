@@ -1,0 +1,17 @@
+build/
+dist/
+extracted/
+generated/
+logs/
+qa_out/
+qa_reports/
+saves/
+config.ini
+*.bin
+*.cue
+*.iso
+*.exe
+*.pdb
+*.ilk
+.vs/
+CMakeUserPresets.json

@@ -1,0 +1,30 @@
+#include <winver.h>
+
+101 ICON "spyro3.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x2L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "HM"
+            VALUE "FileDescription", "Spyro: Year of the Dragon - PS1 Static Recompiler"
+            VALUE "FileVersion", "0.1.0-alpha"
+            VALUE "LegalCopyright", "Copyright (C) 2026 HM (GPL-3.0)"
+            VALUE "ProductName", "Spyro 3 PS1 Static Recomp"
+            VALUE "ProductVersion", "0.1.0-alpha"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

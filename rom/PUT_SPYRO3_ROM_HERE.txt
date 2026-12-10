@@ -1,0 +1,4 @@
+Place your legally dumped Spyro: Year of the Dragon (USA, v1.1 / Rev 1) .bin/.cue file in this folder
+(or keep it anywhere on your PC and select it when you double-click play.bat).
+
+ROM files are ignored by Git so no copyrighted game data is ever committed to the repository.
