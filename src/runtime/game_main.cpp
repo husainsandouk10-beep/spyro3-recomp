@@ -196,6 +196,8 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--boot") do_boot = true;
         else if (arg == "--window") { open_window = true; do_boot = true; }
+        else if (arg == "--game" && i + 1 < argc) { input_path = argv[++i]; }
+        else if (arg.rfind("--game=", 0) == 0) { input_path = arg.substr(7); }
         else if (arg == "--data" && i + 1 < argc) { ++i; }
         else if (arg == "--trace") trace = true;
         else if (arg == "--trace-audio") trace_audio = true;
@@ -223,22 +225,40 @@ int main(int argc, char** argv) {
             qa_cfg.load_timeout = std::stoull(argv[++i]);
         } else if (arg == "--qa-no-pause") {
             qa_cfg.test_pause = false;
+        } else if (arg == "--qa-atlas") {
+            qa_cfg.test_atlas = true;
+        } else if (arg == "--qa-hd") {
+            qa_cfg.capture_hd = true;
+        } else if (arg == "--qa-widescreen") {
+            qa_cfg.widescreen = true;
+        } else if (arg == "--qa-memcard") {
+            qa_cfg.test_memcard = true;
+        } else if (arg == "--qa-load-save") {
+            qa_cfg.test_memcard = true;
+            qa_cfg.boot_load_save = true;
         }
         else if (arg == "--help" || arg == "-h") {
             std::cout
                 << "Usage: spyro3_game [disc.bin | disc.cue | SCUS_944.67] [options]\n"
                 << "Options:\n"
+                << "  --game <path>          Path to Spyro 3 PS1 disc image (.bin/.cue/.iso)\n"
+                << "  --data <dir>           Portable data directory for saves, config.ini, and logs\n"
                 << "  --window               Open a live Windows display window (default when launched without flags)\n"
                 << "  --boot                 Boot Spyro 3 headless\n"
                 << "  --trace                Print BIOS, DMA, CD-ROM, GPU, and function trace\n"
                 << "  --max-calls <N>        Stop after N function calls (default: 5000 headless, 0=unlimited with --window/--qa)\n"
                 << "  --dump-vram <path>     Save 1024x512 VRAM image (PPM) on exit\n"
                 << "  --dump-disp <path>     Save active display screen (PPM) on exit\n"
-                << "  --qa-levels <spec>     Headless QA sweep: all, smoke, homeworlds, bosses, sunrise, midday, evening, midnight, or 10,11,...\n"
+                << "  --qa-levels <spec>     Headless QA sweep: all, extended, cutscenes, smoke, homeworlds, bosses, sunrise, midday, evening, midnight, or 10,11,...\n"
                 << "  --qa-script <file>     Run a custom headless QA input/warp script\n"
                 << "  --qa-out <dir>         Output folder for QA screenshots & qa_events.jsonl (default: qa_out)\n"
                 << "  --qa-play-frames <N>   Active playtest VBlanks per level (default: 240)\n"
-                << "  --qa-load-timeout <N>  Max VBlanks waiting for level load (default: 2400)\n";
+                << "  --qa-load-timeout <N>  Max VBlanks waiting for level load (default: 2400)\n"
+                << "  --qa-hd                Capture headless Direct3D 11 HD frames alongside Classic SW\n"
+                << "  --qa-widescreen        Enable 16:9 widescreen GTE & D3D11 projection in QA mode\n"
+                << "  --qa-atlas             Test opening/closing the Atlas (Select) in each level\n"
+                << "  --qa-memcard           Enable isolated Memory Card in <qa_out>/qa_slot1.mcr\n"
+                << "  --qa-load-save         Boot via Load Game on the isolated QA Memory Card\n";
             return 0;
         } else if (!arg.empty() && arg[0] != '-' && input_path.empty()) {
             input_path = arg;
@@ -248,7 +268,14 @@ int main(int argc, char** argv) {
     if (qa_cfg.enabled) {
         open_window = false;
         if (!max_calls_set) max_calls = 0;
-        if (!memcard_explicit) disable_memcard = true;
+        if (qa_cfg.test_memcard) {
+            if (!memcard_explicit) {
+                memcard_path = (qa_cfg.out_dir / "qa_slot1.mcr").string();
+            }
+            disable_memcard = false;
+        } else if (!memcard_explicit) {
+            disable_memcard = true;
+        }
     }
 
     // If launched by double-clicking spyro3_game.exe (or with no headless flags), default to windowed play!
