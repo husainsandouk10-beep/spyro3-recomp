@@ -7,12 +7,50 @@
 #include "runtime/interpreter.hpp"
 #include "runtime/memory.hpp"
 #include <functional>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace spyro3::runtime {
 
 class Runtime;
 using RecompFn = void (*)(Runtime&, CpuContext&);
+
+// Why the emulated CPU stopped. Anything other than PlayerQuit / WindowClosed / HostRequest is a failure.
+enum class StopReason : u8 {
+    None = 0,
+    PlayerQuit,    // Esc in windowed mode
+    WindowClosed,  // Window close button / Alt+F4
+    HostRequest,   // QA sweep or diagnostic run finished
+    Fatal,         // A runtime watchdog or error path fired (see FatalInfo)
+};
+
+enum class FatalKind : u8 {
+    None = 0,
+    MaxCalls,           // --max-calls limit hit in enter_function
+    MaxDispatchCalls,   // --max-calls limit hit in dispatch
+    LoopWatchdog,       // --max-calls * 1000 loop iterations
+    RecursionGuard,     // dispatch nesting deeper than kMaxDispatchDepth
+    OverlayWatchdog,    // interpreter fallback did not return within its step limit
+    UnmappedTarget,     // jump to an address with no code (not RAM, not a BIOS vector)
+    Break,              // MIPS BREAK (e.g. integer divide by zero)
+    InvalidInstruction, // interpreter hit an undecodable instruction
+    MainReturned,       // the game's entry point returned (it never does on hardware)
+};
+
+struct FatalInfo {
+    FatalKind kind = FatalKind::None;
+    std::string detail;
+    u32 pc = 0;
+    u32 ra = 0;
+    u32 sp = 0;
+    u32 last_fn = 0;
+    u32 last_dispatch = 0;
+    u32 depth = 0;
+    u64 dispatch_calls = 0;
+    std::vector<u32> dispatch_stack; // outermost first
+    std::vector<u32> recent_calls;   // oldest first
+};
 
 class Runtime {
 public:
@@ -67,6 +105,25 @@ public:
     // Returns live DualShock actuator motor strengths (small: 0..255 high-freq, large: 0..255 low-freq).
     void read_pad1_rumble(u8& small_motor, u8& large_motor) const;
 
+    // ---- Stop / fatal-error reporting ----
+    static constexpr u32 kMaxDispatchDepth = 200;
+    static const char* fatal_kind_name(FatalKind k);
+    static const char* stop_reason_name(StopReason r);
+    // Halts the CPU for a normal reason (player quit, window closed, QA finished).
+    void request_stop(CpuContext& ctx, StopReason reason);
+    // Halts the CPU and records a fatal error with PC/RA/last_fn and the call stack. First error wins.
+    void raise_fatal(CpuContext& ctx, FatalKind kind, u32 pc, const std::string& detail);
+    StopReason stop_reason() const { return stop_reason_; }
+    bool has_fatal() const { return fatal_.kind != FatalKind::None; }
+    const FatalInfo& fatal_info() const { return fatal_; }
+    // One-line "[FATAL] ..." summary and a call-stack line, for logs and stderr.
+    std::string fatal_summary_line() const;
+    std::string fatal_stack_line() const;
+    u32 max_call_depth() const { return max_call_depth_; }
+    u64 vblanks_seen() const { return vblanks_seen_; }
+    // Hidden debug switch (--debug-fatal): forces one fatal path to fire after `at_vblank` VBlanks.
+    void set_debug_fatal(FatalKind kind, u64 at_vblank) { debug_fatal_kind_ = kind; debug_fatal_at_vb_ = at_vblank; }
+
     std::size_t registered_function_count() const { return fn_table_.size(); }
     u64 dispatch_calls() const { return dispatch_calls_; }
     u64 fallback_calls() const { return fallback_calls_; }
@@ -79,6 +136,7 @@ public:
 
 private:
     void deliver_pending_irq(CpuContext& ctx);
+    bool debug_force(FatalKind kind);
     bool try_handle_libpad_hle(CpuContext& ctx, u32 func_addr);
     void write_pad_buffers();
 
@@ -110,6 +168,14 @@ private:
     bool pad_com_active_ = false;
     PadState pad1_state_{};
     std::function<void(Runtime&, CpuContext&)> vblank_hook_;
+
+    StopReason stop_reason_ = StopReason::None;
+    FatalInfo fatal_{};
+    u32 max_call_depth_ = 0;
+    u64 vblanks_seen_ = 0;
+    FatalKind debug_fatal_kind_ = FatalKind::None;
+    u64 debug_fatal_at_vb_ = 0;
+    bool debug_fatal_armed_ = false;
 };
 
 } // namespace spyro3::runtime

@@ -198,5 +198,6 @@ Write-Host "  HD / Classic: F1   |   16:9 / 4:3 : F2   |   Fullscreen: Alt+Enter
 Write-Host "  Bug Snap    : F12  |   VRAM View  : Tab  |   Quit      : Esc"
 Write-Host ""
 
-& $gameExe $DiscPath --window
-exit $LASTEXITCODE
+# spyro3_game.exe is a GUI program, so wait for it explicitly to get its exit code.
+$game = Start-Process -FilePath $gameExe -ArgumentList @("`"$DiscPath`"", "--window") -Wait -PassThru
+exit $game.ExitCode

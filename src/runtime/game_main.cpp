@@ -3,8 +3,10 @@
 #include "mips/decoder.hpp"
 #include "runtime/audio_out.hpp"
 #include "runtime/playtest_logger.hpp"
+#include "runtime/progress_watch.hpp"
 #include "runtime/qa_runner.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/screen_mode.hpp"
 #include "runtime/window_win32.hpp"
 #include "scus_94467.hpp"
 
@@ -16,7 +18,14 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <future>
 #include <thread>
+
+// Process exit codes (also listed in recomplauncher.json "exit_codes").
+static constexpr int kExitOk = 0;
+static constexpr int kExitDiscError = 1;   // disc image missing / unreadable / not Spyro 3
+static constexpr int kExitFatal = 2;       // runtime watchdog or error path ([FATAL] in latest_session.log)
+static constexpr int kExitCrash = 3;       // Win32 exception (crash) ([FATAL] crash in latest_session.log)
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -33,7 +42,12 @@ static spyro3::runtime::Runtime* g_crash_rt = nullptr;
 static spyro3::runtime::CpuContext* g_crash_ctx = nullptr;
 static spyro3::runtime::PlaytestLogger* g_crash_logger = nullptr;
 static spyro3::runtime::QaRunner* g_crash_qa = nullptr;
+static spyro3::runtime::Win32Window* g_crash_window = nullptr;
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
+    static volatile LONG in_handler = 0;
+    if (InterlockedExchange(&in_handler, 1) != 0) {
+        TerminateProcess(GetCurrentProcess(), kExitCrash);
+    }
     const DWORD code = ep ? ep->ExceptionRecord->ExceptionCode : 0;
     std::fprintf(stderr, "\n[CRASH] Win32 Exception 0x%08lX\n", static_cast<unsigned long>(code));
     if (g_crash_rt) {
@@ -56,6 +70,16 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
         std::fprintf(stderr, "  Saved crash log & screenshot to logs/latest_session.log and logs/crash_screen.bmp\n");
     }
     std::fflush(stderr);
+    if (g_crash_window) {
+        char msg[512];
+        std::snprintf(msg, sizeof(msg),
+            "Spyro 3 Recomp crashed (Win32 exception 0x%08lX).\n\n"
+            "The details were saved to logs\\latest_session.log and logs\\crash_screen.bmp.\n"
+            "Please attach both files when you report this bug.",
+            static_cast<unsigned long>(code));
+        g_crash_window->show_error_box("Spyro 3 Recomp - crash", msg);
+    }
+    TerminateProcess(GetCurrentProcess(), kExitCrash);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -149,7 +173,74 @@ static std::string browse_for_rom_dialog() {
 }
 #endif
 
+// spyro3_game.exe is a GUI program (subsystem 2), so Windows gives it no console window. Output goes
+// to (1) a file or pipe if the caller redirected it (QA scripts, `| Select-String`); otherwise (2) the
+// terminal it was started from; otherwise (3) a new console window if debug/QA flags were given;
+// otherwise nowhere (normal play from Explorer, Spyro3Launcher or RecompLauncher).
+static bool g_has_console = false;
+
+#ifdef _WIN32
+static bool std_handle_redirected(DWORD id) {
+    HANDLE h = GetStdHandle(id);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) return false;
+    const DWORD type = GetFileType(h);
+    return type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE;
+}
+
+static void attach_console_if_wanted(int argc, char** argv) {
+    const bool out_redirected = std_handle_redirected(STD_OUTPUT_HANDLE);
+    const bool err_redirected = std_handle_redirected(STD_ERROR_HANDLE);
+    if (out_redirected && err_redirected) {
+        g_has_console = true;
+        return;
+    }
+    bool debug_flags = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--trace" || a == "--trace-audio" || a == "--boot" || a == "--help" || a.rfind("--qa", 0) == 0) debug_flags = true;
+    }
+    const bool parent_console = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+    bool attached = parent_console;
+    if (!attached && debug_flags) attached = AllocConsole() != 0;
+    if (!attached) return;
+    FILE* f = nullptr;
+    if (!out_redirected) freopen_s(&f, "CONOUT$", "w", stdout);
+    if (!err_redirected) freopen_s(&f, "CONOUT$", "w", stderr);
+    std::cout.clear();
+    std::cerr.clear();
+    g_has_console = true;
+    char cli_env[4]{};
+    const bool via_cli = GetEnvironmentVariableA("SPYRO3_CLI", cli_env, sizeof(cli_env)) > 0; // spyro3_cli.exe waits
+    if (parent_console && !out_redirected && debug_flags && !via_cli) {
+        // A shell never waits for a GUI program, so its prompt is already back at this point.
+        std::printf("\n[note] spyro3_game.exe is a windowed program, so this shell did not wait for it.\n"
+                    "       Use build\\spyro3_cli.exe (same arguments) or add  | Out-Host  to wait and get the exit code.\n");
+        std::fflush(stdout);
+    }
+}
+#endif
+
+// Startup errors (bad disc, no disc) go to stderr, and to a message box when nobody can see stderr.
+static void report_startup_error(const std::string& msg, bool windowed) {
+    std::cerr << msg << "\n";
+#ifdef _WIN32
+    if (windowed && !g_has_console) {
+        MessageBoxA(nullptr, (msg + "\n\nThis recomp needs Spyro: Year of the Dragon (USA, v1.1 / Rev 1), SCUS-94467.").c_str(),
+                    "Spyro 3 Recomp", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+#else
+    (void)windowed;
+#endif
+}
+
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    attach_console_if_wanted(argc, argv);
+#endif
+    const auto process_start = std::chrono::steady_clock::now();
+    auto ms_since_start = [process_start]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - process_start).count();
+    };
     // Support RecompLauncher portable data folder (--data <dir> or RECOMPLAUNCHER_DATA env var).
     std::filesystem::path data_dir;
     for (int i = 1; i < argc; ++i) {
@@ -191,6 +282,12 @@ int main(int argc, char** argv) {
     bool memcard_explicit = false;
     bool disable_memcard = false;
     spyro3::runtime::QaConfig qa_cfg{};
+    // Hidden debug switches (not in --help): force a fatal path / quit automatically after N VBlanks.
+    spyro3::runtime::FatalKind debug_fatal = spyro3::runtime::FatalKind::None;
+    spyro3::u64 debug_fatal_at_vb = 300;
+    spyro3::u64 debug_quit_after_vb = 0;
+    spyro3::u64 debug_snap_at_vb = 0;
+    bool debug_crash = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -209,6 +306,22 @@ int main(int argc, char** argv) {
         else if (arg == "--dump-disp" && i + 1 < argc) dump_disp_path = argv[++i];
         else if (arg == "--memcard" && i + 1 < argc) { memcard_path = argv[++i]; memcard_explicit = true; }
         else if (arg == "--no-memcard") disable_memcard = true;
+        else if (arg == "--debug-fatal" && i + 1 < argc) {
+            using spyro3::runtime::FatalKind;
+            const std::string k = argv[++i];
+            if (k == "max-calls") debug_fatal = FatalKind::MaxCalls;
+            else if (k == "max-dispatch") debug_fatal = FatalKind::MaxDispatchCalls;
+            else if (k == "loop-watchdog") debug_fatal = FatalKind::LoopWatchdog;
+            else if (k == "recursion") debug_fatal = FatalKind::RecursionGuard;
+            else if (k == "overlay-watchdog") debug_fatal = FatalKind::OverlayWatchdog;
+            else if (k == "unmapped") debug_fatal = FatalKind::UnmappedTarget;
+            else if (k == "break") debug_fatal = FatalKind::Break;
+            else if (k == "crash") debug_crash = true; // raises a real access violation (windowed mode only)
+            else { std::cerr << "Unknown --debug-fatal kind: " << k << "\n"; return kExitDiscError; }
+        }
+        else if (arg == "--debug-fatal-at" && i + 1 < argc) { debug_fatal_at_vb = std::stoull(argv[++i]); }
+        else if (arg == "--debug-quit-after" && i + 1 < argc) { debug_quit_after_vb = std::stoull(argv[++i]); }
+        else if (arg == "--debug-snap-at" && i + 1 < argc) { debug_snap_at_vb = std::stoull(argv[++i]); } // same as F12
         else if (arg == "--qa-levels" && i + 1 < argc) {
             qa_cfg.enabled = true;
             qa_cfg.level_ids = spyro3::runtime::QaRunner::parse_level_spec(argv[++i]);
@@ -233,6 +346,8 @@ int main(int argc, char** argv) {
             qa_cfg.widescreen = true;
         } else if (arg == "--qa-memcard") {
             qa_cfg.test_memcard = true;
+        } else if (arg == "--qa-dump-ram") {
+            qa_cfg.dump_ram = true;
         } else if (arg == "--qa-load-save") {
             qa_cfg.test_memcard = true;
             qa_cfg.boot_load_save = true;
@@ -305,13 +420,8 @@ int main(int argc, char** argv) {
     }
 #endif
     if (input_path.empty()) {
-        std::cerr << "No Spyro 3 disc image selected. Pass a .bin/.cue path or place it in the rom/ folder.\n";
-        return 1;
-    }
-
-    if (open_window && input_path != user_cfg.rom_path) {
-        user_cfg.rom_path = input_path;
-        save_user_config(cfg_path, user_cfg);
+        report_startup_error("No Spyro 3 disc image selected. Pass a .bin/.cue path or place it in the rom/ folder.", open_window);
+        return kExitDiscError;
     }
 
     if (open_window && !max_calls_set) {
@@ -325,20 +435,26 @@ int main(int argc, char** argv) {
 
     if (!spyro3::PsxExe::load_from_file(input_path, exe, &err)) {
         if (!disc.open(input_path, &err)) {
-            std::cerr << "Error: " << err << "\n";
-            return 1;
+            report_startup_error("Could not open the disc image: " + err, open_window);
+            return kExitDiscError;
         }
         has_disc = true;
         auto entry = disc.find_file("SCUS_944.67");
         if (!entry) {
-            std::cerr << "Error: SCUS_944.67 not found on disc.\n";
-            return 1;
+            report_startup_error("SCUS_944.67 was not found on this disc: " + input_path, open_window);
+            return kExitDiscError;
         }
         std::vector<spyro3::u8> raw;
         if (!disc.read_file(*entry, raw) || !spyro3::PsxExe::load_from_bytes(raw, exe, &err)) {
-            std::cerr << "Error loading SCUS_944.67: " << err << "\n";
-            return 1;
+            report_startup_error("Could not load SCUS_944.67 from the disc: " + err, open_window);
+            return kExitDiscError;
         }
+    }
+
+    // Remember the disc only once it has loaded, so a bad path never replaces a good one in config.ini.
+    if (open_window && input_path != user_cfg.rom_path) {
+        user_cfg.rom_path = input_path;
+        save_user_config(cfg_path, user_cfg);
     }
 
     spyro3::runtime::Runtime rt;
@@ -348,6 +464,9 @@ int main(int argc, char** argv) {
     g_crash_ctx = &ctx;
     SetUnhandledExceptionFilter(&crash_handler);
 #endif
+    if (debug_fatal != spyro3::runtime::FatalKind::None) {
+        rt.set_debug_fatal(debug_fatal, debug_fatal_at_vb);
+    }
     rt.load_exe(exe, ctx);
     if (has_disc) {
         rt.memory().cdrom().attach_disc(&disc);
@@ -375,14 +494,37 @@ int main(int argc, char** argv) {
     std::array<spyro3::s16, 735 * 2> audio_buf{};
     auto last_frame_time = std::chrono::steady_clock::now();
     bool rendering_started = false;
+    // Wall-clock profile of startup stages and of each VBlank (written as [BOOT] / [SLOW] log lines).
+    struct HostTiming {
+        std::chrono::steady_clock::time_point prev_hook_exit{};
+        bool have_prev = false;
+        double disc_open_ms = 0, window_ms = 0, audio_ms = 0, before_boot_ms = 0;
+        bool first_vblank_logged = false;
+        bool first_draw_logged = false;
+        spyro3::u32 slow_frames_logged = 0;
+    } host_timing;
+    std::future<bool> audio_init;
+    bool audio_ready = false;
+    host_timing.disc_open_ms = ms_since_start();
     if (open_window) {
+        const auto t_win = std::chrono::steady_clock::now();
         if (!window.create("Spyro: Year of the Dragon — PS1 Static Recomp", 1280, 720)) {
-            std::cerr << "Failed to create Win32 display window.\n";
-            return 1;
+            report_startup_error("Could not create the game window (Direct3D 11 / GDI).", true);
+            return kExitFatal;
         }
-        if (!audio.init()) {
-            std::cerr << "[WARN] Failed to open WinMM audio output; continuing silent.\n";
-        }
+        host_timing.window_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_win).count();
+#ifdef _WIN32
+        g_crash_window = &window;
+#endif
+        window.poll_events(); // keep the new window responsive during startup
+        // Opening the WinMM device can take hundreds of ms when the audio endpoint is asleep, so do it
+        // on a worker thread; the VBlank hook starts submitting audio once it is ready.
+        const auto t_audio = std::chrono::steady_clock::now();
+        audio_init = std::async(std::launch::async, [&audio, &host_timing, t_audio]() {
+            const bool ok = audio.init();
+            host_timing.audio_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_audio).count();
+            return ok;
+        });
         window.set_hd_mode(user_cfg.hd_mode);
         window.set_widescreen_mode(user_cfg.widescreen);
         bool start_bigpicture = false;
@@ -404,13 +546,50 @@ int main(int argc, char** argv) {
             g_crash_logger = &logger;
 #endif
             logger.log_line("Disc: " + input_path + " | MemCard: " + (disable_memcard ? "OFF" : memcard_path) +
-                            " | Audio: " + (audio.is_open() ? "WinMM 44.1kHz" : "OFF") +
+                            " | Audio: WinMM 44.1kHz (opening in background)" +
                             " | Video: " + (window.d3d11_ready() ? ("Direct3D 11 HD (" + window.gpu_adapter_name() + ")") : "Win32 GDI"));
             std::printf("Playtest log active: %s (press F12 anytime to save a bug screenshot!)\n",
                 logger.log_path().string().c_str());
+            char tb[256];
+            std::snprintf(tb, sizeof(tb),
+                "[BOOT] t=%.0f ms disc+exe loaded | window+D3D11 %.0f ms (D3D11 init %.0f ms, shaders %.0f ms)",
+                host_timing.disc_open_ms, host_timing.window_ms, window.d3d11_init_ms(), window.d3d11_shader_ms());
+            logger.log_line(tb);
         }
-        rt.set_vblank_hook([&window, &audio, &logger, &audio_buf, &last_frame_time, &rendering_started](spyro3::runtime::Runtime& r, spyro3::runtime::CpuContext& c) {
-            const auto vblank_enter = std::chrono::steady_clock::now();
+        window.poll_events();
+        spyro3::runtime::ProgressWatch progress_watch;
+        rt.set_vblank_hook([&window, &audio, &logger, &audio_buf, &last_frame_time, &rendering_started, &host_timing, ms_since_start,
+                            &audio_init, &audio_ready, &progress_watch,
+                            debug_quit_after_vb, debug_snap_at_vb, debug_crash, debug_fatal_at_vb](spyro3::runtime::Runtime& r, spyro3::runtime::CpuContext& c) {
+            using clock = std::chrono::steady_clock;
+            const auto vblank_enter = clock::now();
+            auto ms_between = [](clock::time_point a, clock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            // Time the emulated CPU spent since the previous VBlank hook returned.
+            const double emu_ms = host_timing.have_prev ? ms_between(host_timing.prev_hook_exit, vblank_enter) : 0.0;
+            if (!host_timing.first_vblank_logged) {
+                host_timing.first_vblank_logged = true;
+                char tb[96];
+                std::snprintf(tb, sizeof(tb), "[BOOT] t=%.0f ms first VBlank", ms_since_start());
+                logger.log_line(tb);
+            }
+            if (debug_quit_after_vb > 0 && r.vblanks_seen() >= debug_quit_after_vb) {
+                r.request_stop(c, spyro3::runtime::StopReason::HostRequest);
+                return;
+            }
+            {
+                // Total gems / eggs at every level change; [WARN] if either goes down.
+                spyro3::runtime::ProgressWatch::Change pc;
+                if (progress_watch.on_vblank(r, pc)) {
+                    for (const auto& line : spyro3::runtime::ProgressWatch::describe(pc)) logger.log_line(line);
+                }
+            }
+            if (debug_crash && r.vblanks_seen() >= debug_fatal_at_vb) {
+                std::fprintf(stderr, "[DEBUG] --debug-fatal crash: raising an access violation\n");
+                volatile int* volatile bad = nullptr;
+                *bad = 1;
+            }
 
             // Feed live Keyboard + XInput gamepad state into Spyro 3's DualShock pad buffer every VBlank,
             // and mirror DualShock vibration motors back to the XInput controller.
@@ -420,22 +599,38 @@ int main(int argc, char** argv) {
                 r.read_pad1_rumble(sm, lg);
                 window.set_rumble(sm, lg);
             }
-            if (!window.poll_events()) {
-                c.halted = true;
+            const bool still_open = window.poll_events();
+            const auto t_input = clock::now();
+            if (!still_open) {
+                r.request_stop(c, window.quit_by_player() ? spyro3::runtime::StopReason::PlayerQuit
+                                                          : spyro3::runtime::StopReason::WindowClosed);
                 return;
             }
 
             // Sync live F1 (HD/Classic) and F2 (16:9/4:3) toggles into GPU & GTE.
+            // Full-screen 2D screens (logos, title, loading, Atlas) stay 4:3 with black side bars in 16:9.
+            const bool full_2d = spyro3::runtime::is_full_screen_2d(r);
+            const bool pillarbox = window.widescreen_mode() && full_2d;
+            window.set_force_4_3(pillarbox);
+            window.set_edge_mask(full_2d ? spyro3::runtime::kTvEdgeMaskFrac : 0.0f);
             r.memory().gpu().set_hw_render_mode(window.hd_mode() && !window.show_full_vram());
-            c.gte.set_widescreen(window.widescreen_mode() && !window.show_full_vram());
+            c.gte.set_widescreen(window.widescreen_mode() && !pillarbox && !window.show_full_vram());
 
             if (!rendering_started && (r.memory().gpu().draw_calls() + r.memory().gpu().vram_uploads()) > 0) {
                 rendering_started = true;
                 last_frame_time = std::chrono::steady_clock::now();
+                if (!host_timing.first_draw_logged) {
+                    host_timing.first_draw_logged = true;
+                    char tb[96];
+                    std::snprintf(tb, sizeof(tb), "[BOOT] t=%.0f ms first GPU draw/upload (vb=%llu)", ms_since_start(),
+                        static_cast<unsigned long long>(r.vblanks_seen()));
+                    logger.log_line(tb);
+                }
             }
 
             std::filesystem::path hd_snap_path;
-            const bool snap_req = window.consume_snapshot_request();
+            const bool snap_req = window.consume_snapshot_request() ||
+                                  (debug_snap_at_vb > 0 && r.vblanks_seen() == debug_snap_at_vb);
             if (snap_req) {
                 if (window.d3d11_ready()) {
                     // Log metadata & get snap path; D3D11 saves the live HD backbuffer right before Present!
@@ -447,12 +642,43 @@ int main(int argc, char** argv) {
 
             // Generate & submit 735 stereo audio frames BEFORE presenting video so audio timing
             // stays rock-steady even when Classic SW mode does heavier rendering on draw frames.
+            if (!audio_ready && audio_init.valid() &&
+                audio_init.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                const bool ok = audio_init.get();
+                audio_ready = ok;
+                char tb[128];
+                std::snprintf(tb, sizeof(tb), "[BOOT] t=%.0f ms audio %s (open took %.0f ms)", ms_since_start(),
+                    ok ? "ready (WinMM 44.1kHz)" : "FAILED - continuing silent", host_timing.audio_ms);
+                logger.log_line(tb);
+                if (!ok) std::fprintf(stderr, "[WARN] Failed to open WinMM audio output; continuing silent.\n");
+            }
+            const auto t_audio0 = clock::now();
             if (rendering_started) {
                 r.memory().spu().generate_samples(audio_buf.data(), 735u);
-                audio.submit(audio_buf.data(), 735u);
+                if (audio_ready) audio.submit(audio_buf.data(), 735u);
             }
+            const auto t_present0 = clock::now();
 
             window.present(r.memory().gpu(), (snap_req && window.d3d11_ready() && !hd_snap_path.empty()) ? &hd_snap_path : nullptr);
+            const auto t_present1 = clock::now();
+
+            // Any VBlank that took more than 250 ms of wall time gets a breakdown line (first 50 only).
+            {
+                const double input_ms = ms_between(vblank_enter, t_input);
+                const double audio_ms = ms_between(t_audio0, t_present0);
+                const double present_ms = ms_between(t_present0, t_present1);
+                const double total_ms = emu_ms + ms_between(vblank_enter, t_present1);
+                if (total_ms > 250.0 && host_timing.slow_frames_logged < 50) {
+                    ++host_timing.slow_frames_logged;
+                    char tb[256];
+                    std::snprintf(tb, sizeof(tb),
+                        "[SLOW] vb=%llu frame=%.1f ms (emulation=%.1f input+events=%.1f audio=%.1f present=%.1f) gs=%u cd_sec=%llu",
+                        static_cast<unsigned long long>(r.vblanks_seen()), total_ms, emu_ms, input_ms, audio_ms, present_ms,
+                        r.memory().read32(0x8006E424u),
+                        static_cast<unsigned long long>(r.memory().cdrom().sectors_read()));
+                    logger.log_line(tb);
+                }
+            }
 
             if (snap_req && !hd_snap_path.empty()) {
                 const std::string msg = "SNAPSHOT SAVED -> " + hd_snap_path.string();
@@ -474,18 +700,23 @@ int main(int argc, char** argv) {
                     last_frame_time = after_work;
                 }
             } else {
-                const double work_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vblank_enter).count();
+                // Before the game draws anything, count the emulation time since the last VBlank too,
+                // so a long stall during early boot still shows up in the [PERF] max.
+                const double work_ms = emu_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vblank_enter).count();
                 logger.on_vblank(r, c, work_ms);
             }
+            host_timing.prev_hook_exit = clock::now();
+            host_timing.have_prev = true;
         });
     }
 
+    int exit_code = kExitOk;
     spyro3::u64 auto_vb = 0;
     spyro3::runtime::QaRunner qa_runner;
     if (qa_cfg.enabled && !open_window) {
         if (!qa_runner.init(qa_cfg)) {
             std::cerr << "Failed to initialize QA runner.\n";
-            return 1;
+            return kExitFatal;
         }
 #ifdef _WIN32
         g_crash_qa = &qa_runner;
@@ -510,7 +741,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(g.vram_uploads()));
             }
             if (auto_vb >= 820) {
-                c.halted = true;
+                r.request_stop(c, spyro3::runtime::StopReason::HostRequest);
             }
         });
     } else if (auto_start && !open_window) {
@@ -564,10 +795,42 @@ int main(int argc, char** argv) {
         std::printf("\n--- Booting Spyro 3 (window=%s, max_calls=%llu) ---\n",
             open_window ? "ON" : "OFF", static_cast<unsigned long long>(max_calls));
         rt.dispatch(ctx, exe.header.pc0);
+        if (!ctx.halted) {
+            // The game's entry point never returns on real hardware.
+            rt.raise_fatal(ctx, spyro3::runtime::FatalKind::MainReturned, ctx.pc, "main program returned to the runtime");
+        }
         if (qa_runner.is_active()) {
             qa_runner.finish(rt, ctx);
         }
-        logger.stop(rt, ctx);
+        std::string end_reason;
+        if (rt.has_fatal()) {
+            exit_code = kExitFatal;
+            end_reason = std::string("FATAL ERROR (") + spyro3::runtime::Runtime::fatal_kind_name(rt.fatal_info().kind) + ")";
+            const auto bmp = logger.log_fatal(rt, ctx);
+            logger.stop(rt, ctx, end_reason);
+            if (open_window) {
+                std::string msg = "Spyro 3 Recomp stopped because of an internal error:\n\n";
+                msg += spyro3::runtime::Runtime::fatal_kind_name(rt.fatal_info().kind);
+                msg += "\n" + rt.fatal_info().detail + "\n\n";
+                if (logger.log_path().empty()) {
+                    msg += "No log file could be written.";
+                } else {
+                    msg += "The details were saved to:\n" + logger.log_path().string() + "\n";
+                    if (!bmp.empty()) msg += bmp.string() + "\n";
+                    msg += "\nPlease attach these files when you report this bug.";
+                }
+                window.show_error_box("Spyro 3 Recomp - fatal error", msg);
+            }
+        } else {
+            switch (rt.stop_reason()) {
+                case spyro3::runtime::StopReason::PlayerQuit:   end_reason = "player quit (Esc)"; break;
+                case spyro3::runtime::StopReason::WindowClosed: end_reason = "window closed"; break;
+                case spyro3::runtime::StopReason::HostRequest:  end_reason = (debug_quit_after_vb > 0) ? "debug auto-quit (--debug-quit-after)" : "run finished"; break;
+                default:                                        end_reason = "unknown"; break;
+            }
+            logger.stop(rt, ctx, end_reason);
+        }
+        std::printf("Session ended: %s (exit code %d)\n", end_reason.c_str(), exit_code);
         if (open_window) {
             user_cfg.hd_mode = window.hd_mode();
             user_cfg.widescreen = window.widescreen_mode();
@@ -629,5 +892,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    return 0;
+    std::fflush(stdout);
+    std::fflush(stderr);
+    return exit_code;
 }

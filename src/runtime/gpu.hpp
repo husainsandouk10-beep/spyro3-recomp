@@ -16,6 +16,10 @@ struct GpuPrim {
     u16   clut = 0;
     u16   tpage = 0;
     u32   tex_win = 0;
+    // Inclusive texel range this primitive may sample (unwrapped u/v), used by the HD renderer to
+    // stop upscaled edge pixels from bleeding into neighbouring texels (sprites, 2D quads).
+    float uv_lim[4]{}; // umin, vmin, umax, vmax
+    bool  uv_limited = false;
     s16   clip_x1 = 0, clip_y1 = 0, clip_x2 = 1023, clip_y2 = 511;
     bool  textured = false;
     bool  shaded = false;
@@ -45,6 +49,19 @@ public:
     u32 display_width() const;
     u32 display_height() const;
     bool display_enabled() const { return !display_disabled_; }
+    // Raw GP1(06h) horizontal and GP1(07h) vertical display range (GPU clock cycles / scanlines).
+    u32 display_range_x1() const { return disp_x1_; }
+    u32 display_range_x2() const { return disp_x2_; }
+    u32 display_range_y1() const { return disp_y1_; }
+    u32 display_range_y2() const { return disp_y2_; }
+    // Part of the display area the video signal actually shows, from the GP1(06h)/GP1(07h) ranges,
+    // counted from the display origin (pixels beyond it are never sent to the TV).
+    u32 visible_width() const;
+    u32 visible_height() const;
+    // Columns [x_begin, x_end) and rows [0, y_end) of the display area that are shown: the visible
+    // area above minus an optional edge mask (fraction of the display width blacked out per side).
+    struct ShownArea { u32 x_begin, x_end, y_end; };
+    ShownArea shown_area(float edge_mask_frac) const;
 
     u64 gp0_command_count() const { return gp0_cmd_count_; }
     u64 gp1_command_count() const { return gp1_cmd_count_; }
@@ -63,6 +80,9 @@ public:
     void mark_vram_dirty() { vram_dirty_ = true; }
 
     const std::vector<GpuPrim>& hd_prims() const;
+    // Fraction (0..1+) of the display covered by screen-aligned 2D primitives (2D quads, sprites,
+    // CPU image blits) in the current frame. Used to spot full-screen 2D screens such as the Atlas.
+    float screen_2d_coverage() const;
     u64 hd_version() const { return !front_prims_.empty() ? front_prims_version_ : live_prims_version_; }
     u32 hd_disp_x() const { return !front_prims_.empty() ? front_disp_x_ : disp_x_; }
     u32 hd_disp_y() const { return !front_prims_.empty() ? front_disp_y_ : disp_y_; }
@@ -85,6 +105,10 @@ private:
                        bool textured, bool shaded, u8 u0, u8 v0, u8 u1, u8 v1, u8 u2, u8 v2,
                        u16 clut, u16 tpage, bool raw_tex, bool semi_transp);
     void copy_vram_to_vram(s32 sx, s32 sy, s32 dx, s32 dy, s32 w, s32 h);
+    // For screen-aligned 2D quads (HUD glyphs, icons, menus): the inclusive texel range the PS1 samples.
+    static bool compute_quad_uv_limits(const s32* vx, const s32* vy, const u8* tu, const u8* tv, float out[4]);
+    float pending_uv_lim_[4]{};
+    bool pending_uv_limited_ = false;
     u16 sample_texel(u32 u, u32 v, u16 clut, u16 tpage, bool& transparent) const;
     void plot_pixel(s32 x, s32 y, u16 rgb555, bool blend, u32 abr, bool tex_stp = false);
 

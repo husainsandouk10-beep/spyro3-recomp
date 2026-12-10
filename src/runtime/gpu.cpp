@@ -163,6 +163,20 @@ void Gpu::record_prim(const GpuPrim& prim, int buf_idx) {
     }
 }
 
+float Gpu::screen_2d_coverage() const {
+    const auto& prims = hd_prims();
+    const float dw = static_cast<float>(hd_disp_w());
+    const float dh = static_cast<float>(hd_disp_h());
+    if (prims.empty() || dw <= 0.0f || dh <= 0.0f) return 0.0f;
+    double area = 0.0;
+    for (const auto& p : prims) {
+        if (!p.uv_limited && !p.direct_vram) continue;
+        const double a = 0.5 * std::abs((p.x[1] - p.x[0]) * (p.y[2] - p.y[0]) - (p.x[2] - p.x[0]) * (p.y[1] - p.y[0]));
+        area += a;
+    }
+    return static_cast<float>(area / (static_cast<double>(dw) * static_cast<double>(dh)));
+}
+
 const std::vector<GpuPrim>& Gpu::hd_prims() const {
     if (!front_prims_.empty()) return front_prims_;
     return cmds_buf_[(disp_y_ >= kBufSplitY) ? 1 : 0];
@@ -181,6 +195,40 @@ u32 Gpu::display_width() const {
 
 u32 Gpu::display_height() const {
     return (disp_mode_ & 0x04u) ? 480u : 240u;
+}
+
+u32 Gpu::visible_width() const {
+    const u32 w = display_width();
+    if (disp_x2_ <= disp_x1_) return w;
+    u32 div = 8;
+    if (disp_mode_ & 0x40u) {
+        div = 7;
+    } else {
+        switch (disp_mode_ & 3u) {
+            case 0: div = 10; break;
+            case 1: div = 8; break;
+            case 2: div = 5; break;
+            case 3: div = 4; break;
+        }
+    }
+    const u32 vis = (((disp_x2_ - disp_x1_) / div) + 2u) & ~3u; // GPU outputs whole groups of 4 pixels
+    return (vis < 16u) ? w : std::min(vis, w);
+}
+
+u32 Gpu::visible_height() const {
+    const u32 h = display_height();
+    if (disp_y2_ <= disp_y1_) return h;
+    u32 lines = disp_y2_ - disp_y1_;
+    if (h == 480u) lines *= 2u; // interlaced: each scanline range covers two fields
+    return (lines < 16u) ? h : std::min(lines, h);
+}
+
+Gpu::ShownArea Gpu::shown_area(float edge_mask_frac) const {
+    const u32 w = display_width();
+    const u32 m = static_cast<u32>(std::lround(static_cast<double>(w) * std::clamp(edge_mask_frac, 0.0f, 0.25f)));
+    ShownArea a{m, std::min(visible_width(), w - m), visible_height()};
+    if (a.x_end < a.x_begin) a.x_end = a.x_begin;
+    return a;
 }
 
 u32 Gpu::read_gpustat() const {
@@ -487,6 +535,15 @@ void Gpu::draw_rect(u32 cmd, s32 x, s32 y, s32 w, s32 h, u32 color, u8 u0, u8 v0
         p1.shaded = false;
         p1.raw_tex = raw_tex;
         p1.semi_transp = semi_transp;
+        if (textured) {
+            // Exactly the texels the PS1 samples for this sprite: u0..u0+w-1 (or u0-w+1..u0 when flipped).
+            const float um = static_cast<float>(u0), vm = static_cast<float>(v0);
+            p1.uv_lim[0] = flip_x ? (um - static_cast<float>(w - 1)) : um;
+            p1.uv_lim[2] = flip_x ? um : (um + static_cast<float>(w - 1));
+            p1.uv_lim[1] = flip_y ? (vm - static_cast<float>(h - 1)) : vm;
+            p1.uv_lim[3] = flip_y ? vm : (vm + static_cast<float>(h - 1));
+            p1.uv_limited = true;
+        }
 
         GpuPrim p2 = p1;
         p2.x[0] = x1; p2.y[0] = y0; p2.u[0] = fu1; p2.v[0] = fv0;
@@ -527,6 +584,35 @@ void Gpu::draw_rect(u32 cmd, s32 x, s32 y, s32 w, s32 h, u32 color, u8 u0, u8 v0
     }
 }
 
+bool Gpu::compute_quad_uv_limits(const s32* vx, const s32* vy, const u8* tu, const u8* tv, float out[4]) {
+    // Only screen-axis-aligned rectangles whose U follows X and V follows Y (2D quads). 3D polygons
+    // keep their unclamped interpolation.
+    const s32 xmin = std::min({vx[0], vx[1], vx[2], vx[3]}), xmax = std::max({vx[0], vx[1], vx[2], vx[3]});
+    const s32 ymin = std::min({vy[0], vy[1], vy[2], vy[3]}), ymax = std::max({vy[0], vy[1], vy[2], vy[3]});
+    if (xmin == xmax || ymin == ymax) return false;
+    int corners = 0;
+    int u_at[2] = {-1, -1}, v_at[2] = {-1, -1}; // [0]=left/top edge, [1]=right/bottom edge
+    for (int i = 0; i < 4; ++i) {
+        const bool left = (vx[i] == xmin), right = (vx[i] == xmax);
+        const bool top = (vy[i] == ymin), bottom = (vy[i] == ymax);
+        if (!(left || right) || !(top || bottom)) return false;
+        corners |= 1 << ((right ? 1 : 0) + (bottom ? 2 : 0));
+        const int xi = right ? 1 : 0, yi = bottom ? 1 : 0;
+        if (u_at[xi] < 0) u_at[xi] = tu[i]; else if (u_at[xi] != tu[i]) return false;
+        if (v_at[yi] < 0) v_at[yi] = tv[i]; else if (v_at[yi] != tv[i]) return false;
+    }
+    if (corners != 0xF) return false;
+    // The PS1 never samples the texel at the right/bottom edge (that pixel column/row is not drawn),
+    // so when U grows to the right the last sampled texel is u_right - 1 (same for V downward).
+    auto axis = [](int near_edge, int far_edge, float& lo, float& hi) {
+        if (far_edge > near_edge) { lo = static_cast<float>(near_edge); hi = static_cast<float>(far_edge - 1); }
+        else { lo = static_cast<float>(far_edge); hi = static_cast<float>(near_edge); }
+    };
+    axis(u_at[0], u_at[1], out[0], out[2]);
+    axis(v_at[0], v_at[1], out[1], out[3]);
+    return true;
+}
+
 void Gpu::draw_triangle(
     s32 x0, s32 y0, u32 c0,
     s32 x1, s32 y1, u32 c1,
@@ -564,6 +650,10 @@ void Gpu::draw_triangle(
         p.shaded = shaded;
         p.raw_tex = raw_tex;
         p.semi_transp = semi_transp;
+        if (textured && pending_uv_limited_) {
+            for (int k = 0; k < 4; ++k) p.uv_lim[k] = pending_uv_lim_[k];
+            p.uv_limited = true;
+        }
         record_prim(p, buf_idx);
     }
 
@@ -880,12 +970,14 @@ void Gpu::execute_gp0_command() {
             }
         }
 
+        pending_uv_limited_ = textured && quad && compute_quad_uv_limits(vx, vy, tu, tv, pending_uv_lim_);
         draw_triangle(vx[0], vy[0], col[0], vx[1], vy[1], col[1], vx[2], vy[2], col[2],
                       textured, shaded, tu[0], tv[0], tu[1], tv[1], tu[2], tv[2], clut, tpage, raw_tex, semi_transp);
         if (quad) {
             draw_triangle(vx[1], vy[1], col[1], vx[2], vy[2], col[2], vx[3], vy[3], col[3],
                           textured, shaded, tu[1], tv[1], tu[2], tv[2], tu[3], tv[3], clut, tpage, raw_tex, semi_transp);
         }
+        pending_uv_limited_ = false;
         return;
     }
 

@@ -1,11 +1,12 @@
-SPDX-License-Identifier: GPL-3.0-or-later
-
 Spyro: Year of the Dragon — PS1 Static Recompiler
 Copyright (C) 2026 HM
 
 This project is licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
 You may redistribute and/or modify it under the terms of the GNU General Public License
 version 3 (or, at your option, any later version) as published by the Free Software Foundation.
+
+GPL-3.0 covers HM's original code (recompiler, runtime, launcher); the translated game code in the
+release binary belongs to Sony/Insomniac and is not covered by the GPL.
 
 The full text of the GNU General Public License v3.0 is available at:
 https://www.gnu.org/licenses/gpl-3.0.txt

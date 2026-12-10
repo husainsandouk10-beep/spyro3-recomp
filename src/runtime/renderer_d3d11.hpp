@@ -20,6 +20,8 @@ public:
     RendererD3D11& operator=(const RendererD3D11&) = delete;
 
     bool init(void* hwnd, int width, int height);
+    // Initializes Direct3D 11 in offscreen/headless mode (no HWND or swapchain required) for automated HD QA.
+    bool init_headless(int width, int height);
     void shutdown();
 
     void resize(int width, int height);
@@ -35,6 +37,11 @@ public:
     bool is_ready() const;
     bool is_warp() const;
     std::string adapter_name() const;
+    // Wall time spent in D3DCompile during init (for [BOOT] timing).
+    double shader_compile_ms() const { return shader_compile_ms_; }
+    // Blacks out this fraction of the picture width at the left and right edge (TV-style overscan
+    // mask for full-screen 2D screens whose images do not reach the screen edges). 0 = off.
+    void set_edge_mask(float frac) { edge_mask_frac_ = frac; }
     u32 last_prim_count() const;
     u32 last_batch_count() const;
     int width() const { return width_; }
@@ -44,6 +51,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     int width_ = 0;
+    double shader_compile_ms_ = 0.0;
+    float edge_mask_frac_ = 0.0f;
     int height_ = 0;
 };
 

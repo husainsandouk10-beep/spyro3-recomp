@@ -5,6 +5,9 @@ generated/
 logs/
 qa_out/
 qa_reports/
+qa_runs/
+qa_hd/
+qa_baseline/
 saves/
 config.ini
 *.bin

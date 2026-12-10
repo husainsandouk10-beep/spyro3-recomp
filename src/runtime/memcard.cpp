@@ -264,6 +264,9 @@ u32 MemoryCard::read_file_bytes(int head_idx, u32 offset, u8* dst, u32 len) cons
         std::memcpy(dst + done, &data_[card_off], chunk);
         done += chunk;
     }
+    if (done > 0) {
+        const_cast<MemoryCard*>(this)->sectors_read_ += (done + kSectorSize - 1u) / kSectorSize;
+    }
     return done;
 }
 
@@ -283,6 +286,9 @@ u32 MemoryCard::write_file_bytes(int head_idx, u32 offset, const u8* src, u32 le
         const u32 card_off = static_cast<u32>(chain[blk_i] + 1) * kBlockSize + in_blk;
         std::memcpy(&data_[card_off], src + done, chunk);
         done += chunk;
+    }
+    if (done > 0) {
+        sectors_written_ += (done + kSectorSize - 1u) / kSectorSize;
     }
     save_to_disk();
     return done;

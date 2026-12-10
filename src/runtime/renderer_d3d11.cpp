@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -32,8 +33,9 @@ struct D3D11Vertex {
     float col[3];
     float uv[2];
     u32   clut_tpage;
-    u32   flags;
+    u32   flags;      // bit0 textured, bit1 raw texture, bit2 clamp to uv_lim
     u32   tex_win;
+    float uv_lim[4];  // umin, vmin, umax, vmax (inclusive texel range)
 };
 
 struct alignas(16) FrameCB {
@@ -64,6 +66,7 @@ struct VSIn {
     uint   clutTpage : TEXCOORD1;
     uint   flags     : TEXCOORD2;
     uint   texWin    : TEXCOORD3;
+    float4 uvLim     : TEXCOORD4;
 };
 
 struct PSIn {
@@ -73,6 +76,7 @@ struct PSIn {
     nointerpolation uint clutTpage : TEXCOORD1;
     nointerpolation uint flags     : TEXCOORD2;
     nointerpolation uint texWin    : TEXCOORD3;
+    nointerpolation float4 uvLim   : TEXCOORD4;
 };
 
 PSIn VSMain_HD(VSIn i) {
@@ -85,6 +89,7 @@ PSIn VSMain_HD(VSIn i) {
     o.clutTpage = i.clutTpage;
     o.flags = i.flags;
     o.texWin = i.texWin;
+    o.uvLim = i.uvLim;
     return o;
 }
 
@@ -96,6 +101,7 @@ PSIn VSMain_Blit(VSIn i) {
     o.clutTpage = i.clutTpage;
     o.flags = i.flags;
     o.texWin = i.texWin;
+    o.uvLim = i.uvLim;
     return o;
 }
 
@@ -110,8 +116,12 @@ float3 rgb555_to_float3(uint c) {
 }
 
 uint sample_psx_texel(PSIn i) {
-    uint u = asuint(int(floor(i.uv.x))) & 255u;
-    uint v = asuint(int(floor(i.uv.y))) & 255u;
+    float2 uvf = floor(i.uv);
+    // UV limits: upscaled edge pixels can interpolate a hair outside the primitive's texel range
+    // and pick up the neighbouring texel (seams in HUD digits, stray rows above icons). Clamp to it.
+    if ((i.flags & 4u) != 0u) uvf = clamp(uvf, i.uvLim.xy, i.uvLim.zw);
+    uint u = asuint(int(uvf.x)) & 255u;
+    uint v = asuint(int(uvf.y)) & 255u;
 
     if (i.texWin != 0u) {
         uint mx = (i.texWin & 31u) * 8u;
@@ -225,6 +235,7 @@ struct RendererD3D11::Impl {
     u64 last_sw_flips = ~0ULL;
     bool last_hd_mode = true;
     bool last_widescreen = false;
+    float last_edge_mask = 0.0f;
     bool last_full_vram = false;
     bool scene_valid = false;
     bool force_present = true;
@@ -259,6 +270,139 @@ struct RendererD3D11::Impl {
         if (FAILED(device->CreateRenderTargetView(scene_tex.Get(), nullptr, &scene_rtv))) return false;
         const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         ctx->ClearRenderTargetView(scene_rtv.Get(), black);
+        return true;
+    }
+
+    bool create_headless_rtv(int w, int h) {
+        rtv.Reset();
+        scene_rtv.Reset();
+        scene_tex.Reset();
+        scene_valid = false;
+        force_present = true;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(w);
+        td.Height = static_cast<UINT>(h);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &scene_tex))) return false;
+        if (FAILED(device->CreateRenderTargetView(scene_tex.Get(), nullptr, &scene_rtv))) return false;
+        const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        ctx->ClearRenderTargetView(scene_rtv.Get(), black);
+        return true;
+    }
+
+    bool init_pipeline() {
+        auto compile_shader = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& out_blob) -> bool {
+            ComPtr<ID3DBlob> err_blob;
+            HRESULT chr = D3DCompile(kPsxShaderSource, std::strlen(kPsxShaderSource), "psx_hd.hlsl",
+                                     nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                     &out_blob, &err_blob);
+            if (FAILED(chr)) {
+                if (err_blob) {
+                    std::fprintf(stderr, "[D3D11 %s Error] %s\n", entry,
+                        reinterpret_cast<const char*>(err_blob->GetBufferPointer()));
+                }
+                return false;
+            }
+            return true;
+        };
+
+        ComPtr<ID3DBlob> vs_hd_blob, vs_blit_blob, ps_norm_blob, ps_opq_blob, ps_semi_blob, ps_blit_blob;
+        if (!compile_shader("VSMain_HD", "vs_4_0", vs_hd_blob)) return false;
+        if (!compile_shader("VSMain_Blit", "vs_4_0", vs_blit_blob)) return false;
+        if (!compile_shader("PSMain_Normal", "ps_4_0", ps_norm_blob)) return false;
+        if (!compile_shader("PSMain_OpaqueNoStp", "ps_4_0", ps_opq_blob)) return false;
+        if (!compile_shader("PSMain_SemiStp", "ps_4_0", ps_semi_blob)) return false;
+        if (!compile_shader("PSMain_VramBlit", "ps_4_0", ps_blit_blob)) return false;
+
+        if (FAILED(device->CreateVertexShader(vs_hd_blob->GetBufferPointer(), vs_hd_blob->GetBufferSize(), nullptr, &vs_hd))) return false;
+        if (FAILED(device->CreateVertexShader(vs_blit_blob->GetBufferPointer(), vs_blit_blob->GetBufferSize(), nullptr, &vs_blit))) return false;
+        if (FAILED(device->CreatePixelShader(ps_norm_blob->GetBufferPointer(), ps_norm_blob->GetBufferSize(), nullptr, &ps_normal))) return false;
+        if (FAILED(device->CreatePixelShader(ps_opq_blob->GetBufferPointer(), ps_opq_blob->GetBufferSize(), nullptr, &ps_opaque_no_stp))) return false;
+        if (FAILED(device->CreatePixelShader(ps_semi_blob->GetBufferPointer(), ps_semi_blob->GetBufferSize(), nullptr, &ps_semi_stp))) return false;
+        if (FAILED(device->CreatePixelShader(ps_blit_blob->GetBufferPointer(), ps_blit_blob->GetBufferSize(), nullptr, &ps_vram_blit))) return false;
+
+        const D3D11_INPUT_ELEMENT_DESC ied[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,    0, offsetof(D3D11Vertex, pos),        D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(D3D11Vertex, col),        D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, offsetof(D3D11Vertex, uv),         D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT,        0, offsetof(D3D11Vertex, clut_tpage), D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32_UINT,        0, offsetof(D3D11Vertex, flags),      D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 3, DXGI_FORMAT_R32_UINT,        0, offsetof(D3D11Vertex, tex_win),    D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(D3D11Vertex, uv_lim),  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (FAILED(device->CreateInputLayout(ied, 7, vs_hd_blob->GetBufferPointer(), vs_hd_blob->GetBufferSize(), &layout))) return false;
+
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(FrameCB);
+        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device->CreateBuffer(&cbd, nullptr, &cb))) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = Gpu::kVramWidth;
+        td.Height = Gpu::kVramHeight;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &vram_tex))) return false;
+        if (FAILED(device->CreateShaderResourceView(vram_tex.Get(), nullptr, &vram_srv))) return false;
+
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.ScissorEnable = TRUE;
+        rd.DepthClipEnable = FALSE;
+        if (FAILED(device->CreateRasterizerState(&rd, &rs_scissor))) return false;
+
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        bd.RenderTarget[0].BlendEnable = FALSE;
+        if (FAILED(device->CreateBlendState(&bd, &blend_opaque))) return false;
+
+        for (int abr = 0; abr < 4; ++abr) {
+            D3D11_BLEND_DESC abd{};
+            auto& rt = abd.RenderTarget[0];
+            rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            rt.BlendEnable = TRUE;
+            rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+            rt.DestBlendAlpha = D3D11_BLEND_ZERO;
+            rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            switch (abr) {
+                case 0:
+                    rt.SrcBlend = D3D11_BLEND_BLEND_FACTOR;
+                    rt.DestBlend = D3D11_BLEND_BLEND_FACTOR;
+                    rt.BlendOp = D3D11_BLEND_OP_ADD;
+                    break;
+                case 1:
+                    rt.SrcBlend = D3D11_BLEND_ONE;
+                    rt.DestBlend = D3D11_BLEND_ONE;
+                    rt.BlendOp = D3D11_BLEND_OP_ADD;
+                    break;
+                case 2:
+                    rt.SrcBlend = D3D11_BLEND_ONE;
+                    rt.DestBlend = D3D11_BLEND_ONE;
+                    rt.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
+                    break;
+                case 3:
+                    rt.SrcBlend = D3D11_BLEND_BLEND_FACTOR;
+                    rt.DestBlend = D3D11_BLEND_ONE;
+                    rt.BlendOp = D3D11_BLEND_OP_ADD;
+                    break;
+            }
+            if (FAILED(device->CreateBlendState(&abd, &blend_abr[abr]))) return false;
+        }
+
+        if (!ensure_vb(65536u)) return false;
+        ready = true;
         return true;
     }
 
@@ -428,118 +572,78 @@ bool RendererD3D11::init(void* raw_hwnd, int width, int height) {
     }
 
     if (!impl_->create_rtv()) return false;
+    const auto t_pipe = std::chrono::steady_clock::now();
+    const bool pipe_ok = impl_->init_pipeline();
+    shader_compile_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count();
+    return pipe_ok;
+}
 
-    auto compile_shader = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& out_blob) -> bool {
-        ComPtr<ID3DBlob> err_blob;
-        HRESULT chr = D3DCompile(kPsxShaderSource, std::strlen(kPsxShaderSource), "psx_hd.hlsl",
-                                 nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                 &out_blob, &err_blob);
-        if (FAILED(chr)) {
-            if (err_blob) {
-                std::fprintf(stderr, "[D3D11 %s Error] %s\n", entry,
-                    reinterpret_cast<const char*>(err_blob->GetBufferPointer()));
+bool RendererD3D11::init_headless(int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    shutdown();
+
+    width_ = width;
+    height_ = height;
+
+    D3D_FEATURE_LEVEL fl_out{};
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+
+    ComPtr<IDXGIAdapter1> best_adapter;
+    {
+        ComPtr<IDXGIFactory1> dxgi_factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory)))) {
+            SIZE_T best_vram = 0;
+            for (UINT i = 0; ; ++i) {
+                ComPtr<IDXGIAdapter1> cand;
+                if (dxgi_factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(cand->GetDesc1(&desc))) {
+                    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+                    if (!best_adapter || desc.DedicatedVideoMemory > best_vram) {
+                        best_adapter = cand;
+                        best_vram = desc.DedicatedVideoMemory;
+                    }
+                }
             }
-            return false;
         }
-        return true;
-    };
-
-    ComPtr<ID3DBlob> vs_hd_blob, vs_blit_blob, ps_norm_blob, ps_opq_blob, ps_semi_blob, ps_blit_blob;
-    if (!compile_shader("VSMain_HD", "vs_4_0", vs_hd_blob)) return false;
-    if (!compile_shader("VSMain_Blit", "vs_4_0", vs_blit_blob)) return false;
-    if (!compile_shader("PSMain_Normal", "ps_4_0", ps_norm_blob)) return false;
-    if (!compile_shader("PSMain_OpaqueNoStp", "ps_4_0", ps_opq_blob)) return false;
-    if (!compile_shader("PSMain_SemiStp", "ps_4_0", ps_semi_blob)) return false;
-    if (!compile_shader("PSMain_VramBlit", "ps_4_0", ps_blit_blob)) return false;
-
-    if (FAILED(impl_->device->CreateVertexShader(vs_hd_blob->GetBufferPointer(), vs_hd_blob->GetBufferSize(), nullptr, &impl_->vs_hd))) return false;
-    if (FAILED(impl_->device->CreateVertexShader(vs_blit_blob->GetBufferPointer(), vs_blit_blob->GetBufferSize(), nullptr, &impl_->vs_blit))) return false;
-    if (FAILED(impl_->device->CreatePixelShader(ps_norm_blob->GetBufferPointer(), ps_norm_blob->GetBufferSize(), nullptr, &impl_->ps_normal))) return false;
-    if (FAILED(impl_->device->CreatePixelShader(ps_opq_blob->GetBufferPointer(), ps_opq_blob->GetBufferSize(), nullptr, &impl_->ps_opaque_no_stp))) return false;
-    if (FAILED(impl_->device->CreatePixelShader(ps_semi_blob->GetBufferPointer(), ps_semi_blob->GetBufferSize(), nullptr, &impl_->ps_semi_stp))) return false;
-    if (FAILED(impl_->device->CreatePixelShader(ps_blit_blob->GetBufferPointer(), ps_blit_blob->GetBufferSize(), nullptr, &impl_->ps_vram_blit))) return false;
-
-    const D3D11_INPUT_ELEMENT_DESC ied[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,    0, offsetof(D3D11Vertex, pos),        D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR",    0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(D3D11Vertex, col),        D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, offsetof(D3D11Vertex, uv),         D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT,        0, offsetof(D3D11Vertex, clut_tpage), D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 2, DXGI_FORMAT_R32_UINT,        0, offsetof(D3D11Vertex, flags),      D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 3, DXGI_FORMAT_R32_UINT,        0, offsetof(D3D11Vertex, tex_win),    D3D11_INPUT_PER_VERTEX_DATA, 0},
-    };
-    if (FAILED(impl_->device->CreateInputLayout(ied, 6, vs_hd_blob->GetBufferPointer(), vs_hd_blob->GetBufferSize(), &impl_->layout))) return false;
-
-    // Static GPU-local constant buffer updated at most once per frame via UpdateSubresource.
-    D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth = sizeof(FrameCB);
-    cbd.Usage = D3D11_USAGE_DEFAULT;
-    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    if (FAILED(impl_->device->CreateBuffer(&cbd, nullptr, &impl_->cb))) return false;
-
-    // GPU-local 1024x512 R16_UINT PS1 VRAM texture (DEFAULT usage = fast swizzled GPU VRAM!).
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = Gpu::kVramWidth;
-    td.Height = Gpu::kVramHeight;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R16_UINT;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(impl_->device->CreateTexture2D(&td, nullptr, &impl_->vram_tex))) return false;
-    if (FAILED(impl_->device->CreateShaderResourceView(impl_->vram_tex.Get(), nullptr, &impl_->vram_srv))) return false;
-
-    // Rasterizer state with scissor enabled and no culling.
-    D3D11_RASTERIZER_DESC rd{};
-    rd.FillMode = D3D11_FILL_SOLID;
-    rd.CullMode = D3D11_CULL_NONE;
-    rd.ScissorEnable = TRUE;
-    rd.DepthClipEnable = FALSE;
-    if (FAILED(impl_->device->CreateRasterizerState(&rd, &impl_->rs_scissor))) return false;
-
-    // Blend states: Opaque + all 4 PS1 ABR semi-transparency modes.
-    D3D11_BLEND_DESC bd{};
-    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    bd.RenderTarget[0].BlendEnable = FALSE;
-    if (FAILED(impl_->device->CreateBlendState(&bd, &impl_->blend_opaque))) return false;
-
-    for (int abr = 0; abr < 4; ++abr) {
-        D3D11_BLEND_DESC abd{};
-        auto& rt = abd.RenderTarget[0];
-        rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        rt.BlendEnable = TRUE;
-        rt.SrcBlendAlpha = D3D11_BLEND_ONE;
-        rt.DestBlendAlpha = D3D11_BLEND_ZERO;
-        rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        switch (abr) {
-            case 0: // 0.5*B + 0.5*F
-                rt.SrcBlend = D3D11_BLEND_BLEND_FACTOR;
-                rt.DestBlend = D3D11_BLEND_BLEND_FACTOR;
-                rt.BlendOp = D3D11_BLEND_OP_ADD;
-                break;
-            case 1: // B + F
-                rt.SrcBlend = D3D11_BLEND_ONE;
-                rt.DestBlend = D3D11_BLEND_ONE;
-                rt.BlendOp = D3D11_BLEND_OP_ADD;
-                break;
-            case 2: // B - F
-                rt.SrcBlend = D3D11_BLEND_ONE;
-                rt.DestBlend = D3D11_BLEND_ONE;
-                rt.BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
-                break;
-            case 3: // B + 0.25*F
-                rt.SrcBlend = D3D11_BLEND_BLEND_FACTOR;
-                rt.DestBlend = D3D11_BLEND_ONE;
-                rt.BlendOp = D3D11_BLEND_OP_ADD;
-                break;
-        }
-        if (FAILED(impl_->device->CreateBlendState(&abd, &impl_->blend_abr[abr]))) return false;
     }
 
-    if (!impl_->ensure_vb(65536u)) return false;
+    impl_->is_warp = false;
+    HRESULT hr = E_FAIL;
+    if (best_adapter) {
+        hr = D3D11CreateDevice(best_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                               levels, 2, D3D11_SDK_VERSION, &impl_->device, &fl_out, &impl_->ctx);
+    }
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                               levels, 2, D3D11_SDK_VERSION, &impl_->device, &fl_out, &impl_->ctx);
+    }
+    if (FAILED(hr)) {
+        impl_->is_warp = true;
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                               levels, 2, D3D11_SDK_VERSION, &impl_->device, &fl_out, &impl_->ctx);
+        if (FAILED(hr)) return false;
+    }
 
-    impl_->ready = true;
-    return true;
+    impl_->adapter_name = impl_->is_warp ? "WARP Software (Headless)" : "Hardware GPU (Headless)";
+    ComPtr<IDXGIDevice1> dxgi_dev;
+    if (SUCCEEDED(impl_->device.As(&dxgi_dev))) {
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC desc{};
+            if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                char buf[256]{};
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
+                if (buf[0] != '\0') impl_->adapter_name = std::string(buf) + " (Headless)";
+            }
+        }
+    }
+
+    if (!impl_->create_headless_rtv(width, height)) return false;
+    const auto t_pipe = std::chrono::steady_clock::now();
+    const bool pipe_ok = impl_->init_pipeline();
+    shader_compile_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count();
+    return pipe_ok;
 }
 
 void RendererD3D11::shutdown() {
@@ -583,11 +687,12 @@ void RendererD3D11::resize(int width, int height) {
 
 void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool show_full_vram,
                            const std::filesystem::path* save_bmp_path) {
-    if (!impl_ || !impl_->ready || !impl_->rtv || width_ <= 0 || height_ <= 0) return;
+    if (!impl_ || !impl_->ready || !impl_->scene_rtv || width_ <= 0 || height_ <= 0) return;
 
     const bool want_snap = (save_bmp_path && !save_bmp_path->empty());
     const bool mode_changed = (hd_mode != impl_->last_hd_mode) ||
                               (widescreen_16_9 != impl_->last_widescreen) ||
+                              (edge_mask_frac_ != impl_->last_edge_mask) ||
                               (show_full_vram != impl_->last_full_vram);
 
     // If user just toggled from HD -> Classic SW, hold the last HD frame for 1 flip so the
@@ -607,6 +712,7 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
         } else {
             impl_->last_hd_mode = hd_mode;
             impl_->last_widescreen = widescreen_16_9;
+            impl_->last_edge_mask = edge_mask_frac_;
             impl_->last_full_vram = show_full_vram;
             return; // Keep previous frame on screen cleanly while SW warms up 1 frame
         }
@@ -614,6 +720,7 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
 
     impl_->last_hd_mode = hd_mode;
     impl_->last_widescreen = widescreen_16_9;
+    impl_->last_edge_mask = edge_mask_frac_;
     impl_->last_full_vram = show_full_vram;
 
     ID3D11DeviceContext* ctx = impl_->ctx.Get();
@@ -631,6 +738,11 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
         view_h = static_cast<int>(width_ / target_aspect + 0.5);
         view_y = (height_ - view_h) / 2;
     }
+
+    // Horizontal picture limits inside the viewport (edge mask on full-screen 2D screens).
+    const int mask_px = show_full_vram ? 0 : static_cast<int>(std::lround(view_w * edge_mask_frac_));
+    const int pic_l = view_x + mask_px;
+    const int pic_r = view_x + view_w - mask_px;
 
     D3D11_VIEWPORT vp{};
     vp.TopLeftX = static_cast<float>(view_x);
@@ -691,7 +803,16 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
         const UINT offset = 0;
         ID3D11Buffer* vbs[1] = {impl_->vb.Get()};
         ctx->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
-        D3D11_RECT sc{view_x, view_y, view_x + view_w, view_y + view_h};
+        // Only the part of the display area inside the GP1(06h)/GP1(07h) range reaches the TV.
+        int crop_r = pic_r;
+        int crop_b = view_y + view_h;
+        if (!show_full_vram && gpu.display_width() > 0 && gpu.display_height() > 0) {
+            crop_r = std::min(pic_r, view_x + static_cast<int>(std::lround(
+                view_w * static_cast<double>(gpu.visible_width()) / static_cast<double>(gpu.display_width()))));
+            crop_b = view_y + static_cast<int>(std::lround(
+                view_h * static_cast<double>(gpu.visible_height()) / static_cast<double>(gpu.display_height())));
+        }
+        D3D11_RECT sc{pic_l, view_y, crop_r, crop_b};
         ctx->RSSetScissorRects(1, &sc);
         int cached_blend = -1;
         impl_->set_blend(false, 0, cached_blend);
@@ -704,15 +825,16 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
         return;
     }
 
-    // Hardware HD Mode: upload VRAM texture ONLY when textures/CLUTs were actually modified!
-    if (gpu.consume_vram_dirty()) {
+    // Hardware HD Mode: upload VRAM texture ONLY when textures/CLUTs were actually modified
+    // (or always upload right before an offscreen headless capture so textures are guaranteed fresh).
+    if (gpu.consume_vram_dirty() || (!impl_->swapchain && want_snap)) {
         impl_->upload_vram(gpu);
     }
 
     // Render & present ONLY when a new HD frame was actually flipped (exact 30 Hz on Spyro 3),
     // or on mode/aspect/resize/screenshot — eliminates redundant 60 Hz double-rendering!
     const u64 cur_ver = gpu.hd_version();
-    const bool frame_changed = !impl_->scene_valid || mode_changed || (cur_ver != impl_->last_hd_version);
+    const bool frame_changed = !impl_->scene_valid || mode_changed || (!impl_->swapchain && want_snap) || (cur_ver != impl_->last_hd_version);
     if (!frame_changed && !impl_->force_present && !want_snap) {
         return;
     }
@@ -736,9 +858,9 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
         u32 visible_prims = 0;
         bool has_direct_vram = false;
         for (const auto& p : prims) {
-            const int sc_l = std::clamp(view_x + static_cast<int>(std::floor((p.clip_x1 - dx) * sx_scale)), view_x, view_x + view_w);
+            const int sc_l = std::clamp(view_x + static_cast<int>(std::floor((p.clip_x1 - dx) * sx_scale)), pic_l, pic_r);
             const int sc_t = std::clamp(view_y + static_cast<int>(std::floor((p.clip_y1 - dy) * sy_scale)), view_y, view_y + view_h);
-            const int sc_r = std::clamp(view_x + static_cast<int>(std::ceil((p.clip_x2 + 1 - dx) * sx_scale)), view_x, view_x + view_w);
+            const int sc_r = std::clamp(view_x + static_cast<int>(std::ceil((p.clip_x2 + 1 - dx) * sx_scale)), pic_l, pic_r);
             const int sc_b = std::clamp(view_y + static_cast<int>(std::ceil((p.clip_y2 + 1 - dy) * sy_scale)), view_y, view_y + view_h);
             if (sc_r <= sc_l || sc_b <= sc_t) continue;
             ++visible_prims;
@@ -748,7 +870,7 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
             const u32 start = static_cast<u32>(impl_->cpu_verts.size());
 
             const u32 ct = static_cast<u32>(p.clut) | (static_cast<u32>(p.tpage) << 16u);
-            const u32 fl = (p.textured ? 1u : 0u) | (p.raw_tex ? 2u : 0u);
+            const u32 fl = (p.textured ? 1u : 0u) | (p.raw_tex ? 2u : 0u) | ((p.textured && p.uv_limited) ? 4u : 0u);
             for (int k = 0; k < 3; ++k) {
                 D3D11Vertex v{};
                 v.pos[0] = p.x[k];
@@ -762,6 +884,8 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
                 v.clut_tpage = ct;
                 v.flags = fl;
                 v.tex_win = p.tex_win;
+                v.uv_lim[0] = p.uv_lim[0]; v.uv_lim[1] = p.uv_lim[1];
+                v.uv_lim[2] = p.uv_lim[2]; v.uv_lim[3] = p.uv_lim[3];
                 impl_->cpu_verts.push_back(v);
             }
 
@@ -826,9 +950,9 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
             };
 
             for (const auto& b : impl_->batches) {
-                const int sc_l = std::clamp(view_x + static_cast<int>(std::floor((b.clip_x1 - dx) * sx_scale)), view_x, view_x + view_w);
+                const int sc_l = std::clamp(view_x + static_cast<int>(std::floor((b.clip_x1 - dx) * sx_scale)), pic_l, pic_r);
                 const int sc_t = std::clamp(view_y + static_cast<int>(std::floor((b.clip_y1 - dy) * sy_scale)), view_y, view_y + view_h);
-                const int sc_r = std::clamp(view_x + static_cast<int>(std::ceil((b.clip_x2 + 1 - dx) * sx_scale)), view_x, view_x + view_w);
+                const int sc_r = std::clamp(view_x + static_cast<int>(std::ceil((b.clip_x2 + 1 - dx) * sx_scale)), pic_l, pic_r);
                 const int sc_b = std::clamp(view_y + static_cast<int>(std::ceil((b.clip_y2 + 1 - dy) * sy_scale)), view_y, view_y + view_h);
                 if (sc_r <= sc_l || sc_b <= sc_t) continue;
 
@@ -866,25 +990,34 @@ void RendererD3D11::render(Gpu& gpu, bool hd_mode, bool widescreen_16_9, bool sh
 
     impl_->force_present = false;
 
-    // Copy persistent HD scene texture straight to the swapchain backbuffer (instant GPU copy!).
-    ComPtr<ID3D11Texture2D> bb;
-    if (SUCCEEDED(impl_->swapchain->GetBuffer(0, IID_PPV_ARGS(&bb)))) {
-        ctx->CopyResource(bb.Get(), impl_->scene_tex.Get());
-    }
-
-    if (want_snap) {
+    if (impl_->swapchain) {
+        // Copy persistent HD scene texture straight to the swapchain backbuffer (instant GPU copy!).
+        ComPtr<ID3D11Texture2D> bb;
+        if (SUCCEEDED(impl_->swapchain->GetBuffer(0, IID_PPV_ARGS(&bb)))) {
+            ctx->CopyResource(bb.Get(), impl_->scene_tex.Get());
+        }
+        if (want_snap) {
+            save_backbuffer_bmp(*save_bmp_path);
+        }
+        impl_->swapchain->Present(0, 0);
+    } else if (want_snap) {
         save_backbuffer_bmp(*save_bmp_path);
     }
-    impl_->swapchain->Present(0, 0);
 }
 
 bool RendererD3D11::save_backbuffer_bmp(const std::filesystem::path& path) {
-    if (!impl_ || !impl_->ready || !impl_->swapchain) return false;
-    ComPtr<ID3D11Texture2D> bb;
-    if (FAILED(impl_->swapchain->GetBuffer(0, IID_PPV_ARGS(&bb)))) return false;
+    if (!impl_ || !impl_->ready) return false;
+    ComPtr<ID3D11Texture2D> src_tex;
+    if (impl_->swapchain) {
+        if (FAILED(impl_->swapchain->GetBuffer(0, IID_PPV_ARGS(&src_tex)))) return false;
+    } else if (impl_->scene_tex) {
+        src_tex = impl_->scene_tex;
+    } else {
+        return false;
+    }
 
     D3D11_TEXTURE2D_DESC desc{};
-    bb->GetDesc(&desc);
+    src_tex->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -892,7 +1025,7 @@ bool RendererD3D11::save_backbuffer_bmp(const std::filesystem::path& path) {
 
     ComPtr<ID3D11Texture2D> staging;
     if (FAILED(impl_->device->CreateTexture2D(&desc, nullptr, &staging))) return false;
-    impl_->ctx->CopyResource(staging.Get(), bb.Get());
+    impl_->ctx->CopyResource(staging.Get(), src_tex.Get());
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(impl_->ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
@@ -944,6 +1077,7 @@ struct RendererD3D11::Impl {};
 RendererD3D11::RendererD3D11() = default;
 RendererD3D11::~RendererD3D11() = default;
 bool RendererD3D11::init(void*, int, int) { return false; }
+bool RendererD3D11::init_headless(int, int) { return false; }
 void RendererD3D11::shutdown() {}
 void RendererD3D11::resize(int, int) {}
 void RendererD3D11::render(Gpu&, bool, bool, bool, const std::filesystem::path*) {}

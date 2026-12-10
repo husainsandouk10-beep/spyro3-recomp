@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <vector>
 
@@ -36,10 +37,25 @@ bool PlaytestLogger::start(const std::filesystem::path& log_dir) {
     std::filesystem::create_directories(log_dir_, ec);
 
     log_path_ = log_dir_ / "latest_session.log";
+    // Keep the previous session's log (e.g. across a save / quit / reload) instead of wiping it.
+    if (std::filesystem::exists(log_path_, ec)) {
+        const auto prev = log_dir_ / "previous_session.log";
+        std::filesystem::remove(prev, ec);
+        std::filesystem::rename(log_path_, prev, ec);
+    }
     file_.open(log_path_, std::ios::out | std::ios::trunc);
     if (!file_.is_open()) return false;
 
+    // F12 numbering continues after the highest existing snap_NNN.bmp so older snapshots are kept.
     snap_index_ = 0;
+    snap_count_ = 0;
+    for (std::filesystem::directory_iterator it(log_dir_, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() > 9 && name.compare(0, 5, "snap_") == 0 && name.compare(name.size() - 4, 4, ".bmp") == 0) {
+            const unsigned long n = std::strtoul(name.c_str() + 5, nullptr, 10);
+            if (n > snap_index_ && n < 1000000ul) snap_index_ = static_cast<u32>(n);
+        }
+    }
     vblanks_ = 0;
     last_gs_ = 0xFFFFFFFFu;
     last_lvl_st_ = -999;
@@ -137,7 +153,7 @@ void PlaytestLogger::on_vblank(Runtime& rt, const CpuContext& ctx, double frame_
     }
 }
 
-bool PlaytestLogger::save_display_bmp(const Gpu& gpu, const std::filesystem::path& path) {
+bool PlaytestLogger::save_display_bmp(const Gpu& gpu, const std::filesystem::path& path, float edge_mask_frac) {
     const u32 w = gpu.display_width();
     const u32 h = gpu.display_height();
     if (w == 0 || h == 0) return false;
@@ -170,10 +186,15 @@ bool PlaytestLogger::save_display_bmp(const Gpu& gpu, const std::filesystem::pat
     const u16* vram = gpu.vram();
     const u32 off_x = gpu.display_x();
     const u32 off_y = gpu.display_y();
+    const Gpu::ShownArea shown = gpu.shown_area(edge_mask_frac);
 
     for (s32 y = static_cast<s32>(h) - 1; y >= 0; --y) {
         const u32 py = (off_y + static_cast<u32>(y)) & 511u;
         for (u32 x = 0; x < w; ++x) {
+            if (x < shown.x_begin || x >= shown.x_end || static_cast<u32>(y) >= shown.y_end) {
+                row[x * 3 + 0] = row[x * 3 + 1] = row[x * 3 + 2] = 0;
+                continue;
+            }
             const u32 px = (off_x + x) & 1023u;
             const u16 c = vram[py * Gpu::kVramWidth + px];
             const u32 r5 = c & 0x1Fu;
@@ -190,6 +211,7 @@ bool PlaytestLogger::save_display_bmp(const Gpu& gpu, const std::filesystem::pat
 
 std::filesystem::path PlaytestLogger::capture_snapshot(Runtime& rt, const CpuContext& ctx, const char* tag) {
     ++snap_index_;
+    ++snap_count_;
     char fname[64];
     std::snprintf(fname, sizeof(fname), "snap_%03u.bmp", snap_index_);
     const std::filesystem::path out_path = log_dir_.empty() ? std::filesystem::path(fname) : (log_dir_ / fname);
@@ -203,24 +225,41 @@ std::filesystem::path PlaytestLogger::capture_snapshot(Runtime& rt, const CpuCon
 }
 
 void PlaytestLogger::log_crash(u32 exception_code, Runtime& rt, const CpuContext& ctx) {
+    if (!file_.is_open()) return;
     const std::filesystem::path crash_bmp = log_dir_.empty()
         ? std::filesystem::path("crash_screen.bmp")
         : (log_dir_ / "crash_screen.bmp");
     save_display_bmp(rt.memory().gpu(), crash_bmp);
 
-    char hdr[192];
+    char hdr[320];
     std::snprintf(hdr, sizeof(hdr),
-        "[CRASH] Win32 Exception 0x%08X | SP=0x%08X RA=0x%08X last_dispatch=0x%08X | screen=%s",
-        exception_code, ctx.r[29], ctx.r[31], rt.last_dispatch_addr(), crash_bmp.string().c_str());
+        "[FATAL] crash: Win32 exception 0x%08X | PC=0x%08X RA=0x%08X SP=0x%08X last_fn=0x%08X last_dispatch=0x%08X | screen=%s",
+        exception_code, ctx.pc, ctx.r[31], ctx.r[29], rt.last_func_addr(), rt.last_dispatch_addr(), crash_bmp.string().c_str());
     log_line(hdr);
-    log_line("[CRASH STATE] " + format_state_line(rt, ctx));
+    log_line("[FATAL] state: " + format_state_line(rt, ctx));
+    char reason[64];
+    std::snprintf(reason, sizeof(reason), "FATAL ERROR (crash, Win32 exception 0x%08X)", exception_code);
+    stop(rt, ctx, reason);
 }
 
-void PlaytestLogger::stop(const Runtime& rt, const CpuContext& ctx) {
+std::filesystem::path PlaytestLogger::log_fatal(Runtime& rt, const CpuContext& ctx) {
+    if (!file_.is_open()) return {};
+    const std::filesystem::path crash_bmp = log_dir_.empty()
+        ? std::filesystem::path("crash_screen.bmp")
+        : (log_dir_ / "crash_screen.bmp");
+    const bool img_ok = save_display_bmp(rt.memory().gpu(), crash_bmp);
+    log_line(rt.fatal_summary_line());
+    log_line(rt.fatal_stack_line());
+    log_line("[FATAL] state: " + format_state_line(rt, ctx) + " | screen=" + (img_ok ? crash_bmp.string() : std::string("(bmp_failed)")));
+    return img_ok ? crash_bmp : std::filesystem::path{};
+}
+
+void PlaytestLogger::stop(const Runtime& rt, const CpuContext& ctx, const std::string& reason) {
     if (!file_.is_open()) return;
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-        "=== Session Ended cleanly | calls=%llu fallbacks=%llu draws=%llu flips=%llu cd_sec=%llu xa=%llu kon=%llu underruns=%llu snaps=%u PC=0x%08X ===",
+        "=== Session Ended: %s | calls=%llu fallbacks=%llu draws=%llu flips=%llu cd_sec=%llu xa=%llu kon=%llu underruns=%llu snaps=%u max_depth=%u PC=0x%08X ===",
+        reason.c_str(),
         static_cast<unsigned long long>(rt.dispatch_calls()),
         static_cast<unsigned long long>(rt.fallback_calls()),
         static_cast<unsigned long long>(rt.memory().gpu().draw_calls()),
@@ -229,7 +268,7 @@ void PlaytestLogger::stop(const Runtime& rt, const CpuContext& ctx) {
         static_cast<unsigned long long>(rt.memory().cdrom().xa_sectors_decoded()),
         static_cast<unsigned long long>(rt.memory().spu().key_on_count()),
         static_cast<unsigned long long>(rt.memory().spu().cd_underruns()),
-        snap_index_, ctx.pc);
+        snap_count_, rt.max_call_depth(), ctx.pc);
     log_line(buf);
     file_.close();
 }

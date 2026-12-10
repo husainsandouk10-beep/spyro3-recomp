@@ -48,7 +48,9 @@
     }
   ],
   "exit_codes": {
-    "1": "Could not load your Spyro: Year of the Dragon (USA v1.1 / SCUS-94467) disc image. Pick it again on the game's page."
+    "1": "Could not load your Spyro: Year of the Dragon (USA v1.1 / SCUS-94467) disc image. Pick it again on the game's page.",
+    "2": "The game stopped because of an internal error. The reason is the [FATAL] line in logs/latest_session.log; the last frame is in logs/crash_screen.bmp. Please attach both to a bug report.",
+    "3": "The game crashed. Details are in logs/latest_session.log and logs/crash_screen.bmp. Please attach both to a bug report."
   },
   "config": [
     {
@@ -70,7 +72,7 @@
       "id": "renderer",
       "label": "Renderer",
       "group": "Graphics",
-      "help": "Direct3D 11 renders 3D scenes at native HD resolution; Classic uses the authentic PS1 software renderer.",
+      "help": "Direct3D 11 HD renders the PS1's graphics at a higher resolution; PS1 polygon jitter and texture warping are still present. Classic uses the PS1 software renderer at the original resolution.",
       "choices": [
         { "label": "Direct3D 11 HD", "set": { "hd_mode": "1" } },
         { "label": "Classic PS1", "set": { "hd_mode": "0" } }
@@ -81,7 +83,7 @@
       "id": "aspect_ratio",
       "label": "Aspect Ratio",
       "group": "Graphics",
-      "help": "True 16:9 widescreen expands the 3D field of view without stretching.",
+      "help": "16:9 widens the 3D field of view during gameplay. Full-screen 2D screens (logos, menus, loading screens) stay 4:3 with black side bars.",
       "choices": [
         { "label": "16:9 Widescreen", "set": { "widescreen": "1" } },
         { "label": "4:3 Classic", "set": { "widescreen": "0" } }

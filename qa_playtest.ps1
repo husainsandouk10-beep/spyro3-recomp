@@ -1,10 +1,14 @@
 param(
-    [ValidateSet("smoke", "homeworlds", "sunrise", "midday", "evening", "midnight", "bosses", "companions", "sparx", "speedways", "full")]
+    [ValidateSet("smoke", "homeworlds", "sunrise", "midday", "evening", "midnight", "bosses", "companions", "sparx", "speedways", "cutscenes", "full", "extended")]
     [string]$Preset = "smoke",
     [string]$Levels = "",
     [int]$PlayFrames = 240,
     [string]$RefDir = "",
     [string]$SaveBaseline = "",
+    [switch]$Hd,
+    [switch]$Widescreen,
+    [switch]$Atlas,
+    [switch]$MemCardRoundtrip,
     [switch]$Isolated,
     [switch]$AiTriage,
     [switch]$OpenReport
@@ -20,10 +24,14 @@ $argsList = @(
     "--levels", $spec,
     "--play-frames", "$PlayFrames"
 )
-if ($RefDir)       { $argsList += @("--ref-dir", $RefDir) }
-if ($SaveBaseline) { $argsList += @("--save-baseline", $SaveBaseline) }
-if ($Isolated)     { $argsList += "--isolated" }
-if ($AiTriage)     { $argsList += "--ai-triage" }
+if ($RefDir)           { $argsList += @("--ref-dir", $RefDir) }
+if ($SaveBaseline)     { $argsList += @("--save-baseline", $SaveBaseline) }
+if ($Hd)               { $argsList += "--hd" }
+if ($Widescreen)       { $argsList += "--widescreen" }
+if ($Atlas)            { $argsList += "--atlas" }
+if ($MemCardRoundtrip) { $argsList += "--memcard-roundtrip" }
+if ($Isolated)         { $argsList += "--isolated" }
+if ($AiTriage)         { $argsList += "--ai-triage" }
 
 python @argsList
 $rc = $LASTEXITCODE

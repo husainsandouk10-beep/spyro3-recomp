@@ -38,12 +38,22 @@ public:
     bool widescreen_mode() const { return widescreen_16_9_; }
     void set_hd_mode(bool enabled) { hd_mode_ = enabled; }
     void set_widescreen_mode(bool enabled) { widescreen_16_9_ = enabled; }
+    // Shows the current screen 4:3 with black side bars even in 16:9 mode (full-screen 2D screens).
+    void set_force_4_3(bool force) { force_4_3_ = force; }
+    // Blacks out this fraction of the picture width at each side (see RendererD3D11::set_edge_mask).
+    void set_edge_mask(float frac) { edge_mask_frac_ = frac; }
     bool d3d11_ready() const { return d3d11_.is_ready(); }
     std::string gpu_adapter_name() const { return d3d11_.adapter_name(); }
+    double d3d11_init_ms() const { return d3d11_init_ms_; }
+    double d3d11_shader_ms() const { return d3d11_.shader_compile_ms(); }
     u32 last_hd_prims() const { return d3d11_.last_prim_count(); }
     u32 last_hd_batches() const { return d3d11_.last_batch_count(); }
 
     bool is_open() const { return open_; }
+    // True if the window was closed with Esc (player quit) rather than the close button / Alt+F4.
+    bool quit_by_player() const { return quit_by_player_; }
+    // Leaves fullscreen and shows a modal error message box owned by the game window (if any).
+    void show_error_box(const std::string& title, const std::string& text);
     bool show_full_vram() const { return show_full_vram_; }
     bool consume_snapshot_request();
     void set_status_banner(const std::string& msg, u32 frames = 120);
@@ -57,7 +67,11 @@ private:
     bool fullscreen_ = false;
     bool hd_mode_ = true;
     bool widescreen_16_9_ = true;
+    bool force_4_3_ = false;
+    float edge_mask_frac_ = 0.0f;
     bool snapshot_requested_ = false;
+    bool quit_by_player_ = false;
+    double d3d11_init_ms_ = 0.0;
     std::string status_banner_;
     u32 banner_frames_ = 0;
     u16 kb_buttons_ = 0xFFFFu;

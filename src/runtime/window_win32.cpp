@@ -1,5 +1,7 @@
 #include "runtime/window_win32.hpp"
 
+#include <chrono>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -95,6 +97,7 @@ long long __stdcall Win32Window::wnd_proc(void* raw_hwnd, u32 msg, unsigned long
                     if (self->fullscreen_) {
                         self->toggle_fullscreen();
                     } else {
+                        self->quit_by_player_ = true;
                         self->open_ = false;
                         PostMessageA(hwnd, WM_CLOSE, 0, 0);
                     }
@@ -278,7 +281,10 @@ bool Win32Window::create(const std::string& title, int width, int height) {
     GetClientRect(hwnd, &client);
     const int cw = std::max(1, static_cast<int>(client.right - client.left));
     const int ch = std::max(1, static_cast<int>(client.bottom - client.top));
-    if (d3d11_.init(hwnd, cw, ch)) {
+    const auto t_d3d = std::chrono::steady_clock::now();
+    const bool d3d_ok = d3d11_.init(hwnd, cw, ch);
+    d3d11_init_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d3d).count();
+    if (d3d_ok) {
         std::printf("Direct3D 11 HD Renderer initialized (%dx%d, GPU: %s) | F1=HD/Classic, F2=16:9/4:3\n",
             cw, ch, d3d11_.adapter_name().c_str());
     } else {
@@ -286,6 +292,12 @@ bool Win32Window::create(const std::string& title, int width, int height) {
         hd_mode_ = false;
     }
     return true;
+}
+
+void Win32Window::show_error_box(const std::string& title, const std::string& text) {
+    if (fullscreen_) toggle_fullscreen();
+    HWND owner = (hwnd_ && IsWindow(reinterpret_cast<HWND>(hwnd_))) ? reinterpret_cast<HWND>(hwnd_) : nullptr;
+    MessageBoxA(owner, text.c_str(), title.c_str(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 }
 
 void Win32Window::destroy() {
@@ -334,7 +346,8 @@ void Win32Window::present(Gpu& gpu, const std::filesystem::path* save_bmp_path) 
         if (dst_w != d3d11_.width() || dst_h != d3d11_.height()) {
             d3d11_.resize(dst_w, dst_h);
         }
-        d3d11_.render(gpu, hd_mode_, widescreen_16_9_, show_full_vram_, save_bmp_path);
+        d3d11_.set_edge_mask(edge_mask_frac_);
+        d3d11_.render(gpu, hd_mode_, widescreen_16_9_ && !force_4_3_, show_full_vram_, save_bmp_path);
     } else {
         const u32 src_w = show_full_vram_ ? Gpu::kVramWidth : gpu.display_width();
         const u32 src_h = show_full_vram_ ? Gpu::kVramHeight : gpu.display_height();
@@ -343,9 +356,14 @@ void Win32Window::present(Gpu& gpu, const std::filesystem::path* save_bmp_path) 
 
         rgba_buf_.resize(static_cast<std::size_t>(src_w) * src_h);
         const u16* vram = gpu.vram();
+        const Gpu::ShownArea shown = show_full_vram_ ? Gpu::ShownArea{0u, src_w, src_h} : gpu.shown_area(edge_mask_frac_);
         for (u32 y = 0; y < src_h; ++y) {
             const u32 py = (off_y + y) & 511u;
             for (u32 x = 0; x < src_w; ++x) {
+                if (x < shown.x_begin || x >= shown.x_end || y >= shown.y_end) {
+                    rgba_buf_[y * src_w + x] = 0;
+                    continue;
+                }
                 const u32 px = (off_x + x) & 1023u;
                 const u16 c = vram[py * Gpu::kVramWidth + px];
                 const u32 r5 = c & 0x1Fu;
@@ -358,7 +376,7 @@ void Win32Window::present(Gpu& gpu, const std::filesystem::path* save_bmp_path) 
             }
         }
 
-        const double target_aspect = show_full_vram_ ? 2.0 : (widescreen_16_9_ ? (16.0 / 9.0) : (4.0 / 3.0));
+        const double target_aspect = show_full_vram_ ? 2.0 : ((widescreen_16_9_ && !force_4_3_) ? (16.0 / 9.0) : (4.0 / 3.0));
         int view_w = dst_w, view_h = dst_h, view_x = 0, view_y = 0;
         if (static_cast<double>(dst_w) / static_cast<double>(dst_h) > target_aspect) {
             view_w = static_cast<int>(dst_h * target_aspect + 0.5);
@@ -486,6 +504,7 @@ void Win32Window::toggle_fullscreen() {
 bool Win32Window::create(const std::string&, int, int) { return false; }
 void Win32Window::destroy() {}
 bool Win32Window::poll_events() { return false; }
+void Win32Window::show_error_box(const std::string&, const std::string&) {}
 void Win32Window::present(Gpu&, const std::filesystem::path*) {}
 PadState Win32Window::read_pad_state() const { return {}; }
 void Win32Window::set_rumble(u8, u8) {}

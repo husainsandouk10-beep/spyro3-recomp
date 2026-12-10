@@ -1,11 +1,14 @@
 #include "common/psx_exe.hpp"
 #include "mips/decoder.hpp"
 #include "runtime/playtest_logger.hpp"
+#include "runtime/progress_watch.hpp"
 #include "runtime/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -345,7 +348,7 @@ void test_playtest_logger_and_bmp() {
     runtime::PlaytestLogger logger;
     CHECK(logger.start(tmp_dir), "PlaytestLogger started session log");
     const auto snap = logger.capture_snapshot(rt, ctx, "UNIT_TEST");
-    logger.stop(rt, ctx);
+    logger.stop(rt, ctx, "unit test");
 
     CHECK(!snap.empty() && std::filesystem::exists(snap), "PlaytestLogger wrote BMP screenshot");
     CHECK(std::filesystem::file_size(snap) == 54u + 320u * 3u * 240u, "BMP screenshot has exact 24-bit 320x240 size");
@@ -357,7 +360,135 @@ void test_playtest_logger_and_bmp() {
           std::filesystem::file_size(tmp_dir / "latest_session.log") > 100u,
           "PlaytestLogger wrote non-empty latest_session.log");
 
+    // A second session keeps the first log as previous_session.log and does not reuse snap_001.bmp.
+    runtime::PlaytestLogger logger2;
+    CHECK(logger2.start(tmp_dir), "PlaytestLogger started a second session");
+    CHECK(std::filesystem::exists(tmp_dir / "previous_session.log") &&
+          std::filesystem::file_size(tmp_dir / "previous_session.log") > 100u,
+          "previous session log kept as previous_session.log");
+    const auto snap2 = logger2.capture_snapshot(rt, ctx, "UNIT_TEST");
+    logger2.stop(rt, ctx, "unit test");
+    CHECK(snap2.filename() == "snap_002.bmp" && std::filesystem::exists(snap), "F12 numbering continues; snap_001.bmp kept");
+    CHECK(logger2.snapshot_count() == 1u, "snapshot_count() counts this session only");
+
     std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_display_range_crop() {
+    runtime::Runtime rt;
+    auto& gpu = rt.memory().gpu();
+    gpu.write_gp1(0x08000002u);                      // 512x240
+    gpu.write_gp1(0x06000000u | 0x267u | (0xC67u << 12)); // Spyro 3's horizontal range (2560 cycles)
+    gpu.write_gp1(0x07000000u | 0x10u | (0x100u << 10));  // 240 lines
+    CHECK(gpu.visible_width() == 512u && gpu.visible_height() == 240u, "standard GP1 range shows the full 512x240 display");
+    gpu.write_gp1(0x06000000u | 0x260u | (0xA60u << 12)); // 2048 cycles / 5 -> 409 -> 408 px (multiple of 4)
+    gpu.write_gp1(0x07000000u | 0x18u | (0xF8u << 10));   // 224 lines
+    CHECK(gpu.visible_width() == 408u, "narrow GP1(06h) range crops the right side");
+    CHECK(gpu.visible_height() == 224u, "narrow GP1(07h) range crops the bottom");
+    gpu.write_gp1(0x06000000u | 0x267u | (0xC67u << 12));
+    gpu.write_gp1(0x07000000u | 0x10u | (0x100u << 10));
+    const auto shown = gpu.shown_area(8.0f / 512.0f);
+    CHECK(shown.x_begin == 8u && shown.x_end == 504u && shown.y_end == 240u, "edge mask blacks 8 of 512 px per side");
+    const auto full = gpu.shown_area(0.0f);
+    CHECK(full.x_begin == 0u && full.x_end == 512u, "no edge mask shows every column");
+}
+
+void test_progress_watch_warns_on_drop() {
+    using runtime::ProgressWatch;
+    runtime::Runtime rt;
+    auto& m = rt.memory();
+    ProgressWatch w;
+    ProgressWatch::Change c;
+    m.write32(runtime::kSpyro3GameStateAddr, 0);
+    m.write32(ProgressWatch::kLevelIdAddr, 10);
+    m.write32(ProgressWatch::kTotalGemsAddr, 120);
+    m.write32(ProgressWatch::kTotalEggsAddr, 3);
+    CHECK(w.on_vblank(rt, c) && c.to_level == 10 && c.gems == 120 && c.eggs == 3 && !c.gems_dropped, "first level logs totals");
+    CHECK(!w.on_vblank(rt, c), "no line while the level stays the same");
+    m.write32(ProgressWatch::kLevelIdAddr, 11);
+    m.write32(ProgressWatch::kTotalGemsAddr, 100);
+    CHECK(w.on_vblank(rt, c) && c.gems_dropped && !c.eggs_dropped, "gems going down is flagged");
+    const auto lines = ProgressWatch::describe(c);
+    CHECK(lines.size() == 2 && lines[1].rfind("[WARN] total gems went down", 0) == 0, "drop produces a [WARN] line");
+    m.write32(runtime::kSpyro3GameStateAddr, 11); // title screen resets the baseline
+    CHECK(!w.on_vblank(rt, c), "title screen logs nothing");
+    m.write32(runtime::kSpyro3GameStateAddr, 0);
+    m.write32(ProgressWatch::kTotalGemsAddr, 0);
+    m.write32(ProgressWatch::kTotalEggsAddr, 0);
+    CHECK(w.on_vblank(rt, c) && !c.gems_dropped && !c.eggs_dropped, "new game after the title is not a drop");
+}
+
+void test_fatal_paths_are_reported() {
+    // 1. Invalid instruction inside an interpreter fallback -> FatalKind::InvalidInstruction.
+    {
+        runtime::Runtime rt;
+        runtime::CpuContext ctx;
+        ctx.reset();
+        rt.write32(ctx, 0x80050000u, 0xFC000000u); // undefined opcode 0x3F
+        ctx.r[29] = 0x801FFF00u;
+        ctx.r[31] = 0x80050100u;
+        rt.dispatch(ctx, 0x80050000u);
+        CHECK(ctx.halted && rt.has_fatal() && rt.fatal_info().kind == runtime::FatalKind::InvalidInstruction,
+              "invalid instruction in interpreter fallback raises a fatal error");
+        CHECK(rt.stop_reason() == runtime::StopReason::Fatal, "fatal sets stop reason Fatal");
+        CHECK(rt.fatal_summary_line().rfind("[FATAL] invalid instruction", 0) == 0, "fatal summary line starts with [FATAL]");
+    }
+    // 2. BREAK in interpreter -> FatalKind::Break, PC recorded.
+    {
+        runtime::Runtime rt;
+        runtime::CpuContext ctx;
+        ctx.reset();
+        rt.write32(ctx, 0x80050000u, 0x0000000Du); // break
+        ctx.r[31] = 0x80050100u;
+        rt.dispatch(ctx, 0x80050000u);
+        CHECK(rt.has_fatal() && rt.fatal_info().kind == runtime::FatalKind::Break && rt.fatal_info().pc == 0x80050000u,
+              "BREAK in interpreter raises fatal with PC");
+    }
+    // 3. Unmapped target (not RAM, not a BIOS vector).
+    {
+        runtime::Runtime rt;
+        runtime::CpuContext ctx;
+        ctx.reset();
+        rt.dispatch(ctx, 0x1F000000u);
+        CHECK(rt.has_fatal() && rt.fatal_info().kind == runtime::FatalKind::UnmappedTarget, "unmapped target raises fatal");
+    }
+    // 4. Normal stop is not fatal; first reason wins.
+    {
+        runtime::Runtime rt;
+        runtime::CpuContext ctx;
+        ctx.reset();
+        rt.request_stop(ctx, runtime::StopReason::PlayerQuit);
+        rt.request_stop(ctx, runtime::StopReason::WindowClosed);
+        CHECK(ctx.halted && !rt.has_fatal() && rt.stop_reason() == runtime::StopReason::PlayerQuit,
+              "player quit is a normal stop and keeps the first reason");
+    }
+    // 5. Logger writes [FATAL] lines, crash_screen.bmp and a "Session Ended: FATAL ERROR" last line.
+    {
+        const std::filesystem::path tmp_dir = "build/test_logs_fatal";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        runtime::Runtime rt;
+        runtime::CpuContext ctx;
+        ctx.reset();
+        rt.memory().gpu().write_gp1(0x08000001u);
+        rt.dispatch(ctx, 0x1F000000u);
+        runtime::PlaytestLogger logger;
+        CHECK(logger.start(tmp_dir), "logger started for fatal test");
+        const auto bmp = logger.log_fatal(rt, ctx);
+        logger.stop(rt, ctx, "FATAL ERROR (unmapped dispatch target)");
+        CHECK(!bmp.empty() && std::filesystem::exists(tmp_dir / "crash_screen.bmp"), "fatal path saves crash_screen.bmp");
+        std::ifstream lf(tmp_dir / "latest_session.log");
+        std::string line, last;
+        bool saw_fatal = false;
+        while (std::getline(lf, line)) {
+            if (line.find("[FATAL] unmapped dispatch target") != std::string::npos) saw_fatal = true;
+            last = line;
+        }
+        CHECK(saw_fatal, "session log has a [FATAL] line with the reason");
+        CHECK(last.find("Session Ended: FATAL ERROR") != std::string::npos, "last log line says the session ended with a fatal error");
+        lf.close();
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
 }
 
 } // namespace
@@ -372,6 +503,9 @@ int main() {
     test_spu_and_xa_audio();
     test_memcard_save_and_reload();
     test_playtest_logger_and_bmp();
+    test_display_range_crop();
+    test_progress_watch_warns_on_drop();
+    test_fatal_paths_are_reported();
 
     if (g_failures == 0) {
         std::printf("ALL CORE TESTS PASSED!\n");

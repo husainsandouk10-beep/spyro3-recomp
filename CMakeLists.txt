@@ -21,6 +21,7 @@ endif()
 # Common utilities: PS1 BIN/ISO9660 reader, PS-X EXE loader, Spyro 3 WAD parser
 # ---------------------------------------------------------------------------
 add_library(spyro3_common STATIC
+    src/common/disc_verify.cpp
     src/common/psx_disc.cpp
     src/common/psx_exe.cpp
     src/common/spyro_wad.cpp
@@ -89,12 +90,20 @@ if(WIN32)
         src/launcher/launcher_main.cpp
         src/resources/spyro3.rc
     )
-    target_link_libraries(Spyro3Launcher PRIVATE user32 gdi32 d2d1 dwrite dwmapi comdlg32 shell32)
+    # spyro3_common gives the launcher the disc reader and the SHA-256 disc check (no game code).
+    target_link_libraries(Spyro3Launcher PRIVATE spyro3_common user32 gdi32 d2d1 dwrite dwmapi comdlg32 shell32)
     add_custom_command(TARGET Spyro3Launcher POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:Spyro3Launcher>"
             "${CMAKE_CURRENT_SOURCE_DIR}/Spyro3Launcher.exe"
     )
+endif()
+
+# ---------------------------------------------------------------------------
+# Console front end for spyro3_game.exe (terminals and scripts; not shipped in the release zip)
+# ---------------------------------------------------------------------------
+if(WIN32)
+    add_executable(spyro3_cli src/cli/spyro3_cli.cpp)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -110,6 +119,14 @@ if(SPYRO3_BUILD_RECOMPILED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/scu
     )
     target_include_directories(spyro3_game PRIVATE generated src)
     target_link_libraries(spyro3_game PRIVATE spyro3_runtime)
+    if(WIN32)
+        # GUI program (subsystem 2): no console window when started from Explorer or a launcher.
+        # It attaches to the parent console when started from a terminal (see game_main.cpp).
+        set_target_properties(spyro3_game PROPERTIES WIN32_EXECUTABLE TRUE)
+        if(MSVC)
+            target_link_options(spyro3_game PRIVATE /ENTRY:mainCRTStartup)
+        endif()
+    endif()
     if(MSVC)
         # Provide 8 MB host stack headroom for large statically recompiled 3D routines (e.g., fn_8002239C).
         target_link_options(spyro3_game PRIVATE /STACK:8388608)

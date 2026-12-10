@@ -2,6 +2,7 @@
 #include "mips/decoder.hpp"
 
 #include <cstdio>
+#include <string>
 
 namespace spyro3::runtime {
 
@@ -25,6 +26,100 @@ void Runtime::reset() {
     pad_act1_large_idx_ = 1;
     pad_com_active_ = false;
     pad1_state_ = PadState{};
+    stop_reason_ = StopReason::None;
+    fatal_ = FatalInfo{};
+    max_call_depth_ = 0;
+    vblanks_seen_ = 0;
+    debug_fatal_armed_ = false;
+}
+
+const char* Runtime::fatal_kind_name(FatalKind k) {
+    switch (k) {
+        case FatalKind::None:               return "none";
+        case FatalKind::MaxCalls:           return "max calls reached";
+        case FatalKind::MaxDispatchCalls:   return "max dispatch calls reached";
+        case FatalKind::LoopWatchdog:       return "loop watchdog";
+        case FatalKind::RecursionGuard:     return "recursion guard";
+        case FatalKind::OverlayWatchdog:    return "overlay interpreter watchdog";
+        case FatalKind::UnmappedTarget:     return "unmapped dispatch target";
+        case FatalKind::Break:              return "MIPS BREAK";
+        case FatalKind::InvalidInstruction: return "invalid instruction";
+        case FatalKind::MainReturned:       return "game entry point returned";
+    }
+    return "unknown";
+}
+
+const char* Runtime::stop_reason_name(StopReason r) {
+    switch (r) {
+        case StopReason::None:         return "none";
+        case StopReason::PlayerQuit:   return "player quit";
+        case StopReason::WindowClosed: return "window closed";
+        case StopReason::HostRequest:  return "run finished";
+        case StopReason::Fatal:        return "fatal error";
+    }
+    return "unknown";
+}
+
+void Runtime::request_stop(CpuContext& ctx, StopReason reason) {
+    if (stop_reason_ == StopReason::None) stop_reason_ = reason;
+    ctx.halted = true;
+}
+
+void Runtime::raise_fatal(CpuContext& ctx, FatalKind kind, u32 pc, const std::string& detail) {
+    if (has_fatal()) { ctx.halted = true; return; }
+    fatal_.kind = kind;
+    fatal_.detail = detail;
+    if (debug_fatal_armed_ && debug_fatal_kind_ == kind) {
+        fatal_.detail += " [forced by --debug-fatal]";
+        debug_fatal_armed_ = false;
+        debug_fatal_kind_ = FatalKind::None;
+    }
+    fatal_.pc = pc;
+    fatal_.ra = ctx.r[31];
+    fatal_.sp = ctx.r[29];
+    fatal_.last_fn = last_func_addr_;
+    fatal_.last_dispatch = last_dispatch_addr_;
+    fatal_.depth = call_depth_;
+    fatal_.dispatch_calls = dispatch_calls_;
+    const u32 n = (call_depth_ < 256u) ? call_depth_ : 256u;
+    fatal_.dispatch_stack.assign(dispatch_stack_, dispatch_stack_ + n);
+    const u32 rn = (recent_calls_pos_ < 32u) ? recent_calls_pos_ : 32u;
+    fatal_.recent_calls.clear();
+    for (u32 i = 0; i < rn; ++i) {
+        fatal_.recent_calls.push_back(recent_calls_[(recent_calls_pos_ - rn + i) & 31u]);
+    }
+    stop_reason_ = StopReason::Fatal;
+    ctx.halted = true;
+    std::fprintf(stderr, "%s\n%s\n", fatal_summary_line().c_str(), fatal_stack_line().c_str());
+    std::fflush(stderr);
+}
+
+std::string Runtime::fatal_summary_line() const {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "[FATAL] %s | %s | PC=0x%08X RA=0x%08X SP=0x%08X last_fn=0x%08X last_dispatch=0x%08X depth=%u calls=%llu vb=%llu",
+        fatal_kind_name(fatal_.kind), fatal_.detail.c_str(), fatal_.pc, fatal_.ra, fatal_.sp,
+        fatal_.last_fn, fatal_.last_dispatch, fatal_.depth,
+        static_cast<unsigned long long>(fatal_.dispatch_calls),
+        static_cast<unsigned long long>(vblanks_seen_));
+    return buf;
+}
+
+std::string Runtime::fatal_stack_line() const {
+    std::string out = "[FATAL] dispatch stack (outer->inner):";
+    char b[16];
+    const std::size_t n = fatal_.dispatch_stack.size();
+    const std::size_t first = (n > 24) ? (n - 24) : 0;
+    if (first > 0) out += " ...";
+    for (std::size_t i = first; i < n; ++i) { std::snprintf(b, sizeof(b), " %08X", fatal_.dispatch_stack[i]); out += b; }
+    out += " | recent calls (old->new):";
+    for (u32 a : fatal_.recent_calls) { std::snprintf(b, sizeof(b), " %08X", a); out += b; }
+    return out;
+}
+
+bool Runtime::debug_force(FatalKind kind) {
+    // Stays armed until raise_fatal() actually fires for this kind.
+    return debug_fatal_armed_ && debug_fatal_kind_ == kind;
 }
 
 void Runtime::update_pad1_state(const PadState& state) {
@@ -251,6 +346,14 @@ void Runtime::deliver_pending_irq(CpuContext& ctx) {
     ctx.insn_count = now_insns;
     in_irq_ = false;
 
+    if (is_vblank) {
+        ++vblanks_seen_;
+        if (debug_fatal_kind_ != FatalKind::None && !debug_fatal_armed_ && vblanks_seen_ >= debug_fatal_at_vb_) {
+            debug_fatal_armed_ = true;
+            std::fprintf(stderr, "[DEBUG] --debug-fatal armed: %s at vb=%llu\n",
+                fatal_kind_name(debug_fatal_kind_), static_cast<unsigned long long>(vblanks_seen_));
+        }
+    }
     if (is_vblank && !ctx.halted) {
         write_pad_buffers();
         if (vblank_hook_) {
@@ -268,10 +371,15 @@ bool Runtime::enter_function(CpuContext& ctx, u32 func_addr) {
         return false; // Handled natively by DualShock HLE
     }
     ++dispatch_calls_;
-    if (max_dispatch_calls_ > 0 && dispatch_calls_ > max_dispatch_calls_) {
-        std::printf("[RUNTIME] Reached max calls (%llu) at 0x%08X, halting cleanly.\n",
+    if ((max_dispatch_calls_ > 0 && dispatch_calls_ > max_dispatch_calls_) || debug_force(FatalKind::MaxCalls)) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "limit=%llu (--max-calls) entering fn 0x%08X",
             static_cast<unsigned long long>(max_dispatch_calls_), func_addr);
-        ctx.halted = true;
+        raise_fatal(ctx, FatalKind::MaxCalls, func_addr, b);
+        return false;
+    }
+    if (debug_force(FatalKind::Break)) {
+        handle_break(ctx, func_addr);
         return false;
     }
     if (!in_irq_) {
@@ -306,11 +414,9 @@ bool Runtime::check_loop_tick(CpuContext& ctx, u32 pc) {
     } else if ((ctx.insn_count & 0x0Fu) == 0) {
         mem_.tick_fast_timers(32);
     }
-    if (max_dispatch_calls_ > 0 && ctx.insn_count > max_dispatch_calls_ * 1000ull) {
-        std::printf("[RUNTIME] Loop watchdog reached at 0x%08X (ticks=%llu), halting cleanly.\n",
-            pc, static_cast<unsigned long long>(ctx.insn_count));
-        std::fflush(stdout);
-        ctx.halted = true;
+    if ((max_dispatch_calls_ > 0 && ctx.insn_count > max_dispatch_calls_ * 1000ull) || debug_force(FatalKind::LoopWatchdog)) {
+        raise_fatal(ctx, FatalKind::LoopWatchdog, pc,
+            "loop ticks=" + std::to_string(ctx.insn_count) + " limit=" + std::to_string(max_dispatch_calls_ * 1000ull) + " (--max-calls x1000)");
         return false;
     }
     return true;
@@ -346,22 +452,20 @@ void Runtime::dispatch(CpuContext& ctx, u32 target_addr) {
         ~DepthGuard() { --d; }
     } depth_guard(call_depth_);
 
-    if (call_depth_ > 180) {
-        std::printf("[DEPTH=%u] dispatch -> 0x%08X (last_fn=0x%08X, pc=0x%08X, sp=0x%08X, ra=0x%08X)\n",
-            call_depth_, target_addr, last_func_addr_, ctx.pc, ctx.r[29], ctx.r[31]);
-        std::fflush(stdout);
-        if (call_depth_ > 200) {
-            std::printf("[RUNTIME] Recursion guard triggered, halting cleanly.\n");
-            ctx.halted = true;
-            return;
-        }
+    if (call_depth_ > max_call_depth_) max_call_depth_ = call_depth_;
+    if (call_depth_ > kMaxDispatchDepth || debug_force(FatalKind::RecursionGuard)) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "depth=%u > %u while dispatching 0x%08X", call_depth_, kMaxDispatchDepth, target_addr);
+        raise_fatal(ctx, FatalKind::RecursionGuard, target_addr, b);
+        return;
     }
 
     ++dispatch_calls_;
-    if (max_dispatch_calls_ > 0 && dispatch_calls_ > max_dispatch_calls_) {
-        std::printf("[RUNTIME] Reached max dispatch calls (%llu), halting cleanly.\n",
-            static_cast<unsigned long long>(max_dispatch_calls_));
-        ctx.halted = true;
+    if ((max_dispatch_calls_ > 0 && dispatch_calls_ > max_dispatch_calls_) || debug_force(FatalKind::MaxDispatchCalls)) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "limit=%llu (--max-calls) while dispatching 0x%08X",
+            static_cast<unsigned long long>(max_dispatch_calls_), target_addr);
+        raise_fatal(ctx, FatalKind::MaxDispatchCalls, target_addr, b);
         return;
     }
 
@@ -380,14 +484,15 @@ void Runtime::dispatch(CpuContext& ctx, u32 target_addr) {
             static_cast<unsigned long long>(dispatch_calls_), lookup_addr, ctx.r[4], ctx.r[5], ctx.r[29]);
     }
 
-    auto it = fn_table_.find(lookup_addr);
+    const bool force_unmapped = debug_force(FatalKind::UnmappedTarget);
+    auto it = force_unmapped ? fn_table_.end() : fn_table_.find(lookup_addr);
     if (it != fn_table_.end()) {
         it->second(*this, ctx);
         return;
     }
 
     // 3. Fallback to reference interpreter for uncompiled addresses (e.g., dynamic overlays or mid-fn jumps).
-    if (allow_interp_fallback_ && psx_is_ram_addr(target_addr)) {
+    if (!force_unmapped && allow_interp_fallback_ && psx_is_ram_addr(target_addr)) {
         ++fallback_calls_;
         if (trace_calls_ && fallback_calls_ <= 20) {
             std::printf("[OVERLAY/INTERP #%llu] PC=0x%08X ra=0x%08X sp=0x%08X\n",
@@ -396,18 +501,27 @@ void Runtime::dispatch(CpuContext& ctx, u32 target_addr) {
         }
         const u32 ret_addr = ctx.r[31];
         ctx.pc = lookup_addr;
-        const u64 limit = (max_dispatch_calls_ == 0) ? 0ull : max_fallback_steps_;
+        // No step limit in normal play (max_calls == 0); --max-calls N enables it for headless debugging.
+        u64 limit = (max_dispatch_calls_ == 0) ? 0ull : max_fallback_steps_;
+        if (debug_force(FatalKind::OverlayWatchdog)) limit = 1;
         const u64 ran = interp_.run_until(ctx, mem_, bios_, ret_addr, limit, this);
-        if (!ctx.halted && ctx.pc != ret_addr) {
-            std::printf("[OVERLAY/INTERP] Watchdog reached at PC=0x%08X after %llu steps, halting cleanly.\n",
-                ctx.pc, static_cast<unsigned long long>(ran));
-            ctx.halted = true;
+        u8 fk = 0; u32 fpc = 0, fraw = 0;
+        if (interp_.take_fault(fk, fpc, fraw)) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "interpreter at 0x%08X insn=0x%08X (fallback entry 0x%08X)", fpc, fraw, lookup_addr);
+            raise_fatal(ctx, fk == 1 ? FatalKind::Break : FatalKind::InvalidInstruction, fpc, b);
+        } else if (!ctx.halted && ctx.pc != ret_addr) {
+            char b[128];
+            std::snprintf(b, sizeof(b), "entry 0x%08X still at PC=0x%08X after %llu steps (limit %llu)",
+                lookup_addr, ctx.pc, static_cast<unsigned long long>(ran), static_cast<unsigned long long>(limit));
+            raise_fatal(ctx, FatalKind::OverlayWatchdog, ctx.pc, b);
         }
         return;
     }
 
-    std::printf("[RUNTIME] Unmapped dispatch target 0x%08X (ra=0x%08X)\n", target_addr, ctx.r[31]);
-    ctx.halted = true;
+    char b[96];
+    std::snprintf(b, sizeof(b), "no code at 0x%08X (ra=0x%08X)", target_addr, ctx.r[31]);
+    raise_fatal(ctx, FatalKind::UnmappedTarget, target_addr, b);
 }
 
 u32 Runtime::mips_lwl(CpuContext&, u32 addr, u32 rt) {
@@ -472,8 +586,9 @@ void Runtime::handle_syscall(CpuContext& ctx, u32 pc) {
 }
 
 void Runtime::handle_break(CpuContext& ctx, u32 pc) {
-    std::printf("[RUNTIME] BREAK at 0x%08X\n", pc);
-    ctx.halted = true;
+    char b[96];
+    std::snprintf(b, sizeof(b), "BREAK instruction at 0x%08X (usually integer divide by zero)", pc);
+    raise_fatal(ctx, FatalKind::Break, pc, b);
 }
 
 } // namespace spyro3::runtime

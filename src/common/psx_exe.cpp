@@ -50,6 +50,16 @@ bool PsxExe::load_from_file(const std::filesystem::path& path, PsxExe& out, std:
         return false;
     }
     const auto sz = f.tellg();
+    // Check the 8-byte "PS-X EXE" magic before reading anything else: callers also pass whole disc
+    // images (.bin, hundreds of MB) here, which must not be read into memory just to be rejected.
+    char magic[8]{};
+    f.seekg(0, std::ios::beg);
+    f.read(magic, sizeof(magic));
+    constexpr std::streamoff kMaxExeSize = 8 * 1024 * 1024; // PS1 RAM is 2 MB; anything bigger is not an EXE
+    if (!f || std::memcmp(magic, "PS-X EXE", 8) != 0 || sz > kMaxExeSize) {
+        if (error_out) *error_out = "Not a PS-X EXE file: " + path.string();
+        return false;
+    }
     std::vector<u8> raw(static_cast<std::size_t>(sz));
     f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char*>(raw.data()), sz);

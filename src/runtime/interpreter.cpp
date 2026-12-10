@@ -128,10 +128,12 @@ void Interpreter::exec_non_branch(CpuContext& ctx, Memory& mem, BiosHle& bios, u
             bios.handle_syscall(ctx, mem, pc);
             break;
         case mips::Opcode::BREAK:
+            fault_kind_ = 1; fault_pc_ = pc; fault_raw_ = raw;
             ctx.halted = true;
             break;
         default:
-            std::printf("[INTERP] Invalid instruction 0x%08X at 0x%08X\n", raw, pc);
+            std::fprintf(stderr, "[INTERP] Invalid instruction 0x%08X at 0x%08X\n", raw, pc);
+            fault_kind_ = 2; fault_pc_ = pc; fault_raw_ = raw;
             ctx.halted = true;
             break;
     }

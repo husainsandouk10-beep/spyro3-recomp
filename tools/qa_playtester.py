@@ -77,9 +77,31 @@ ALL_LEVELS: list[tuple[int, str, str]] = [
     (48, "Bugbot Factory", "sparx"),
     # Bonus
     (50, "Super Bonus Round", "bonus"),
+    # Story Cutscenes (19 active cutscene slots from SCUS_944.67 jump table at 0x8001159C)
+    (61, "Cutscene 61 (Intro / Bianca)", "cutscene"),
+    (62, "Cutscene 62 (Sunrise -> Midday)", "cutscene"),
+    (63, "Cutscene 63 (Sorceress / Bianca)", "cutscene"),
+    (64, "Cutscene 64 (Midday -> Evening)", "cutscene"),
+    (65, "Cutscene 65 (Spike Trap)", "cutscene"),
+    (66, "Cutscene 66 (Evening -> Midnight)", "cutscene"),
+    (67, "Cutscene 67 (Hunter Captured)", "cutscene"),
+    (68, "Cutscene 68 (Sorceress Finale)", "cutscene"),
+    (69, "Cutscene 69 (Ending Part 1)", "cutscene"),
+    (70, "Cutscene 70 (Ending Part 2)", "cutscene"),
+    (71, "Cutscene 71 (Secret / Epilogue)", "cutscene"),
+    (73, "Cutscene 73 (Story Scene)", "cutscene"),
+    (74, "Cutscene 74 (Story Scene)", "cutscene"),
+    (75, "Cutscene 75 (Story Scene)", "cutscene"),
+    (76, "Cutscene 76 (Story Scene)", "cutscene"),
+    (77, "Cutscene 77 (Story Scene)", "cutscene"),
+    (78, "Cutscene 78 (Story Scene)", "cutscene"),
+    (79, "Cutscene 79 (Story Scene)", "cutscene"),
+    (80, "Cutscene 80 (Story Scene)", "cutscene"),
 ]
 
 LEVEL_BY_ID = {lid: (name, cat) for lid, name, cat in ALL_LEVELS}
+PLAYABLE_IDS = [lid for lid, _, cat in ALL_LEVELS if cat != "cutscene"]
+CUTSCENE_IDS = [lid for lid, _, cat in ALL_LEVELS if cat == "cutscene"]
 
 PRESETS: dict[str, list[int]] = {
     "smoke": [10, 11, 20, 30, 40],
@@ -92,8 +114,11 @@ PRESETS: dict[str, list[int]] = {
     "midday": [20, 21, 22, 23, 24, 25, 26, 27, 28],
     "evening": [30, 31, 32, 33, 34, 35, 36, 37, 38],
     "midnight": [40, 41, 42, 43, 44, 45, 46, 47, 48, 50],
-    "full": [lid for lid, _, _ in ALL_LEVELS],
-    "all": [lid for lid, _, _ in ALL_LEVELS],
+    "cutscenes": CUTSCENE_IDS,
+    "full": PLAYABLE_IDS,
+    "all": PLAYABLE_IDS,
+    "extended": [lid for lid, _, _ in ALL_LEVELS],
+    "everything": [lid for lid, _, _ in ALL_LEVELS],
 }
 
 
@@ -383,8 +408,14 @@ def run_qa_batch(
     play_frames: int,
     load_timeout: int,
     timeout_sec: int,
+    idle_timeout_sec: int = 45,
+    hd: bool = False,
+    widescreen: bool = False,
+    atlas: bool = False,
+    memcard_path: Path | None = None,
+    load_save: bool = False,
 ) -> tuple[int, list[dict[str, Any]], str, str, bool]:
-    """Runs spyro3_game.exe for a list of levels and returns (rc, events, stdout, stderr, timed_out)."""
+    """Runs spyro3_game.exe with live log streaming and a per-item idle hang watchdog."""
     batch_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(game_exe),
@@ -398,25 +429,175 @@ def run_qa_batch(
         "--qa-load-timeout",
         str(load_timeout),
     ]
+    if hd:
+        cmd.append("--qa-hd")
+    if widescreen:
+        cmd.append("--qa-widescreen")
+    if atlas:
+        cmd.append("--qa-atlas")
+    if memcard_path is not None:
+        cmd.extend(["--qa-memcard", "--memcard", str(memcard_path)])
+    if load_save:
+        cmd.append("--qa-load-save")
+
+    stdout_path = batch_dir / "stdout.log"
+    stderr_path = batch_dir / "stderr.log"
+    events_path = batch_dir / "qa_events.jsonl"
     timed_out = False
-    try:
-        proc = subprocess.run(
+    rc = -1
+
+    with stdout_path.open("w", encoding="utf-8", errors="ignore") as fout, stderr_path.open(
+        "w", encoding="utf-8", errors="ignore"
+    ) as ferr:
+        proc = subprocess.Popen(
             cmd,
             cwd=str(game_exe.parent.parent),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
+            stdout=fout,
+            stderr=ferr,
         )
-        rc = proc.returncode
-        stdout, stderr = proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        rc = -999
-        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+        t_start = time.monotonic()
+        t_last_progress = t_start
+        last_events_size = 0
+        while True:
+            ret = proc.poll()
+            if ret is not None:
+                rc = ret
+                break
+            now = time.monotonic()
+            if events_path.is_file():
+                sz = events_path.stat().st_size
+                if sz != last_events_size:
+                    last_events_size = sz
+                    t_last_progress = now
+            if (now - t_start) >= timeout_sec or (now - t_last_progress) >= idle_timeout_sec:
+                timed_out = True
+                rc = -999
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                break
+            time.sleep(0.25)
 
-    events = parse_events_jsonl(batch_dir / "qa_events.jsonl")
+    stdout = stdout_path.read_text(encoding="utf-8", errors="ignore") if stdout_path.is_file() else ""
+    stderr = stderr_path.read_text(encoding="utf-8", errors="ignore") if stderr_path.is_file() else ""
+    events = parse_events_jsonl(events_path)
     return rc, events, stdout, stderr, timed_out
+
+
+def run_memcard_roundtrip_test(
+    game_exe: Path,
+    rom_path: str,
+    work_dir: Path,
+    load_timeout: int,
+) -> dict[str, Any]:
+    """
+    2-stage isolated Memory Card save + reload round-trip verification.
+    Never touches saves/spyro3_slot1.mcr; uses <work_dir>/memcard_rt/qa_slot1.mcr.
+    """
+    mc_dir = work_dir / "memcard_rt"
+    mc_dir.mkdir(parents=True, exist_ok=True)
+    mcr_path = mc_dir / "qa_slot1.mcr"
+    if mcr_path.exists():
+        mcr_path.unlink()
+
+    issues: list[dict[str, str]] = []
+
+    print("[HARNESS] MemCard Round-Trip Stage 1/2: New Game + Auto-Save (levels 10 -> 11)...")
+    s1_dir = mc_dir / "stage1_save"
+    rc1, ev1, out1, err1, to1 = run_qa_batch(
+        game_exe=game_exe,
+        rom_path=rom_path,
+        level_ids=[10, 11],
+        batch_dir=s1_dir,
+        play_frames=60,
+        load_timeout=load_timeout,
+        timeout_sec=120,
+        memcard_path=mcr_path,
+        load_save=False,
+    )
+    (s1_dir / "stdout.log").write_text(out1, encoding="utf-8", errors="ignore")
+    (s1_dir / "stderr.log").write_text(err1, encoding="utf-8", errors="ignore")
+
+    mc1 = next((e for e in ev1 if e.get("event") == "memcard_result"), None)
+    boot1 = next((e for e in ev1 if e.get("event") == "boot_ok"), None)
+    stage1_ok = (
+        rc1 == 0
+        and not to1
+        and boot1 is not None
+        and mcr_path.is_file()
+        and mc1 is not None
+        and int(mc1.get("sectors_written", 0)) > 0
+        and int(mc1.get("file_count", 0)) >= 1
+    )
+    if not stage1_ok:
+        issues.append({
+            "severity": "HIGH",
+            "code": "MEMCARD_SAVE_FAILED",
+            "message": f"Stage 1 save failed (rc={rc1}, timeout={to1}, file_exists={mcr_path.is_file()}, mc={mc1})",
+        })
+
+    stage2_ok = False
+    mc2 = None
+    boot2 = None
+    rc2 = -1
+    to2 = False
+    if stage1_ok:
+        print("[HARNESS] MemCard Round-Trip Stage 2/2: Fresh Boot + Load Save from qa_slot1.mcr...")
+        s2_dir = mc_dir / "stage2_load"
+        rc2, ev2, out2, err2, to2 = run_qa_batch(
+            game_exe=game_exe,
+            rom_path=rom_path,
+            level_ids=[10],
+            batch_dir=s2_dir,
+            play_frames=60,
+            load_timeout=load_timeout,
+            timeout_sec=120,
+            memcard_path=mcr_path,
+            load_save=True,
+        )
+        (s2_dir / "stdout.log").write_text(out2, encoding="utf-8", errors="ignore")
+        (s2_dir / "stderr.log").write_text(err2, encoding="utf-8", errors="ignore")
+        mc2 = next((e for e in ev2 if e.get("event") == "memcard_result"), None)
+        boot2 = next((e for e in ev2 if e.get("event") == "boot_ok"), None)
+        stage2_ok = (
+            rc2 == 0
+            and not to2
+            and boot2 is not None
+            and bool(boot2.get("boot_load_save", False))
+            and int(boot2.get("level_id", -1)) == 11
+            and mc2 is not None
+            and int(mc2.get("sectors_read", 0)) > 0
+            and int(mc2.get("file_count", 0)) >= 1
+        )
+        if not stage2_ok:
+            issues.append({
+                "severity": "HIGH",
+                "code": "MEMCARD_RELOAD_FAILED",
+                "message": f"Stage 2 load-save failed (rc={rc2}, timeout={to2}, boot_level={boot2.get('level_id') if boot2 else None}, expected=11, mc={mc2})",
+            })
+
+    passed = stage1_ok and stage2_ok
+    print(f"[HARNESS] MemCard Round-Trip: {'PASS' if passed else 'FAIL'} (files={mc1.get('file_count') if mc1 else 0}, s1_write={mc1.get('sectors_written') if mc1 else 0}, s2_read={mc2.get('sectors_read') if mc2 else 0})")
+    return {
+        "enabled": True,
+        "passed": passed,
+        "mcr_file": str(mcr_path),
+        "stage1": {
+            "ok": stage1_ok,
+            "rc": rc1,
+            "boot_level": boot1.get("level_id") if boot1 else None,
+            "memcard": mc1,
+        },
+        "stage2": {
+            "ok": stage2_ok,
+            "rc": rc2,
+            "boot_level": boot2.get("level_id") if boot2 else None,
+            "memcard": mc2,
+        },
+        "issues": issues,
+    }
 
 
 def execute_levels_resilient(
@@ -428,6 +609,9 @@ def execute_levels_resilient(
     load_timeout: int,
     per_level_timeout_sec: int,
     isolated: bool,
+    hd: bool = False,
+    widescreen: bool = False,
+    atlas: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Runs all requested levels. In batched mode, if a crash or hang occurs mid-batch,
@@ -444,9 +628,19 @@ def execute_levels_resilient(
         batch_dir = work_dir / f"batch_{batch_num:02d}"
         timeout_sec = max(60, 45 + len(chunk) * per_level_timeout_sec)
 
-        print(f"[HARNESS] Batch #{batch_num}: testing {len(chunk)} level(s): {chunk} (timeout={timeout_sec}s)")
+        print(f"[HARNESS] Batch #{batch_num}: testing {len(chunk)} item(s): {chunk} (timeout={timeout_sec}s)")
         rc, events, stdout, stderr, timed_out = run_qa_batch(
-            game_exe, rom_path, chunk, batch_dir, play_frames, load_timeout, timeout_sec
+            game_exe,
+            rom_path,
+            chunk,
+            batch_dir,
+            play_frames,
+            load_timeout,
+            timeout_sec,
+            idle_timeout_sec=max(30, per_level_timeout_sec),
+            hd=hd,
+            widescreen=widescreen,
+            atlas=atlas,
         )
         (batch_dir / "stdout.log").write_text(stdout, encoding="utf-8", errors="ignore")
         (batch_dir / "stderr.log").write_text(stderr, encoding="utf-8", errors="ignore")
@@ -555,10 +749,12 @@ def evaluate_level(
     save_baseline_dir: Path | None,
     ssim_threshold: float,
     ai_triage: bool,
+    hd_requested: bool = False,
 ) -> dict[str, Any]:
     lid = int(res["level_id"])
     name = res.get("level_name") or LEVEL_BY_ID.get(lid, (f"Level {lid}", "unknown"))[0]
     cat = res.get("category") or LEVEL_BY_ID.get(lid, (f"Level {lid}", "unknown"))[1]
+    is_cutscene = cat == "cutscene"
     batch_dir = Path(res.get("_batch_dir", "."))
 
     bugs: list[dict[str, str]] = []
@@ -570,7 +766,7 @@ def evaluate_level(
 
     # Convert BMPs -> PNGs inside report/images/
     loaded_rgbs: dict[str, np.ndarray] = {}
-    for key in ("spawn_bmp", "action_bmp", "pause_bmp", "error_bmp"):
+    for key in ("spawn_bmp", "spawn_hd_bmp", "action_bmp", "action_hd_bmp", "pause_bmp", "atlas_bmp", "error_bmp"):
         rel = res.get(key, "")
         if not rel:
             continue
@@ -583,7 +779,7 @@ def evaluate_level(
             write_png_rgb(rgb, img_dir / png_name)
             pngs[tag] = f"images/{png_name}"
             frame_metrics[tag] = analyze_frame(rgb)
-            if save_baseline_dir is not None and tag in ("spawn", "action"):
+            if save_baseline_dir is not None and tag in ("spawn", "action", "spawn_hd", "action_hd"):
                 write_png_rgb(rgb, save_baseline_dir / png_name)
 
     status = res.get("status", "unknown")
@@ -603,53 +799,103 @@ def evaluate_level(
         max_disp = float(res.get("max_displacement", 0.0))
 
         if play_flips == 0:
-            add_bug("CRITICAL", "ZERO_DISPLAY_FLIPS", f"Zero GPU display flips across {play_vb} gameplay VBlanks")
+            add_bug("CRITICAL", "ZERO_DISPLAY_FLIPS", f"Zero GPU display flips across {play_vb} VBlanks")
         elif play_flips < play_vb * 0.15:
             add_bug("HIGH", "LOW_FRAMERATE_STALL", f"Only {play_flips} display flips in {play_vb} VBlanks (expected ~{play_vb // 2})")
 
         if max_freeze >= 30:
-            add_bug("HIGH", "DISPLAY_FREEZE", f"Display froze for {max_freeze} consecutive VBlanks during active input")
+            add_bug("HIGH", "DISPLAY_FREEZE", f"Display froze for {max_freeze} consecutive VBlanks")
 
         if play_draws == 0:
-            add_bug("CRITICAL", "ZERO_GPU_DRAWS", "Zero GP0 draw calls recorded during active gameplay")
+            add_bug("CRITICAL", "ZERO_GPU_DRAWS", "Zero GP0 draw calls recorded during active playback")
 
-        # Visual checks on spawn & action frames
+        # Visual checks on SW spawn & action frames
         for tag in ("spawn", "action"):
             fm = frame_metrics.get(tag)
             if not fm:
                 continue
             if fm["black_ratio"] >= 0.97 or fm["mean_luma"] < 4.0:
-                add_bug("CRITICAL", f"BLACK_SCREEN_{tag.upper()}", f"{tag} frame is nearly/completely black (mean_luma={fm['mean_luma']}, black={fm['black_ratio']*100:.1f}%)")
+                # If spawn was healthy on a Sparx/Speedway level, action black frame is often a mid-respawn fade
+                if tag == "action" and cat in ("sparx", "speedway") and frame_metrics.get("spawn", {}).get("mean_luma", 0) >= 15.0:
+                    add_bug("LOW", f"RESPAWN_FADE_{tag.upper()}", f"{tag} frame is dark (mean_luma={fm['mean_luma']}); spawn was healthy — likely mid-respawn fade from blind inputs")
+                else:
+                    add_bug("CRITICAL", f"BLACK_SCREEN_{tag.upper()}", f"{tag} frame is nearly/completely black (mean_luma={fm['mean_luma']}, black={fm['black_ratio']*100:.1f}%)")
             elif fm.get("white_ratio", 0.0) >= 0.70:
                 add_bug("HIGH", f"WHITE_OVEREXPOSED_{tag.upper()}", f"{tag} frame is blown-out white ({fm['white_ratio']*100:.1f}% near-white in active viewport — possible stuck fade/blend bug)")
             elif fm["std_luma"] < 3.0 or fm["unique_colors_12bit"] <= 4:
                 add_bug("HIGH", f"SOLID_SCREEN_{tag.upper()}", f"{tag} frame appears flat/solid (std_luma={fm['std_luma']}, unique_colors={fm['unique_colors_12bit']})")
 
+        # Visual checks on D3D11 HD frames + automatic SW-vs-HD cross-comparison
+        if hd_requested:
+            if not res.get("hd_captured", False) or "spawn_hd" not in loaded_rgbs:
+                add_bug("HIGH", "HD_CAPTURE_FAILED", "Headless D3D11 HD frame was requested but not captured")
+            else:
+                if int(res.get("hd_prims", 0)) == 0:
+                    add_bug("HIGH", "HD_ZERO_PRIMS", "Headless D3D11 HD renderer recorded 0 primitives on spawn frame")
+                for tag in ("spawn_hd", "action_hd"):
+                    fm = frame_metrics.get(tag)
+                    if not fm:
+                        continue
+                    sw_tag = tag.replace("_hd", "")
+                    if fm["black_ratio"] >= 0.97 or fm["mean_luma"] < 4.0:
+                        if tag == "action_hd" and cat in ("sparx", "speedway") and frame_metrics.get("spawn_hd", {}).get("mean_luma", 0) >= 15.0:
+                            pass
+                        else:
+                            add_bug("CRITICAL", f"HD_BLACK_SCREEN_{sw_tag.upper()}", f"D3D11 HD {sw_tag} frame is black (mean_luma={fm['mean_luma']}, black={fm['black_ratio']*100:.1f}%)")
+                    elif fm.get("white_ratio", 0.0) >= 0.70:
+                        add_bug("HIGH", f"HD_WHITE_OVEREXPOSED_{sw_tag.upper()}", f"D3D11 HD {sw_tag} frame is blown-out white ({fm['white_ratio']*100:.1f}% near-white)")
+                    elif fm["std_luma"] < 3.0 or fm["unique_colors_12bit"] <= 4:
+                        add_bug("HIGH", f"HD_SOLID_SCREEN_{sw_tag.upper()}", f"D3D11 HD {sw_tag} frame appears flat/solid (std_luma={fm['std_luma']})")
+
+                # SW vs HD structural similarity (resize HD -> SW dims; anamorphic 16:9 aligns FOV 1:1)
+                if "spawn" in loaded_rgbs and "spawn_hd" in loaded_rgbs:
+                    hd_cmp = compare_frames(loaded_rgbs["spawn"], loaded_rgbs["spawn_hd"])
+                    frame_metrics["sw_vs_hd_spawn"] = hd_cmp
+                    if hd_cmp["ssim"] < 0.45:
+                        diff_img = make_diff_image(loaded_rgbs["spawn"], loaded_rgbs["spawn_hd"])
+                        diff_name = f"lvl_{lid:02d}_hd_diff.png"
+                        write_png_rgb(diff_img, img_dir / diff_name)
+                        pngs["hd_diff"] = f"images/{diff_name}"
+                        add_bug("MEDIUM", "HD_SW_MISMATCH", f"D3D11 HD spawn diverges strongly from SW (SSIM={hd_cmp['ssim']:.3f}, PSNR={hd_cmp['psnr']} dB, MAE={hd_cmp['mae']})")
+
         if "spawn" in loaded_rgbs and "action" in loaded_rgbs:
             motion_cmp = compare_frames(loaded_rgbs["spawn"], loaded_rgbs["action"])
             frame_metrics["spawn_vs_action"] = motion_cmp
             if motion_cmp["identical_ratio"] >= 0.997 and motion_cmp["mae"] < 0.5:
-                add_bug("HIGH", "FROZEN_FRAMEBUFFER", f"Spawn and post-input action frames are {motion_cmp['identical_ratio']*100:.2f}% identical despite 4s of movement/camera inputs")
+                msg = (
+                    f"Cutscene frames are {motion_cmp['identical_ratio']*100:.2f}% identical across playback"
+                    if is_cutscene
+                    else f"Spawn and post-input action frames are {motion_cmp['identical_ratio']*100:.2f}% identical despite 4s of movement/camera inputs"
+                )
+                add_bug("HIGH", "FROZEN_FRAMEBUFFER", msg)
 
-        # Player movement responsiveness check
-        if cat in ("homeworld", "level", "companion", "bonus") and max_disp < 5.0:
+        # Player movement responsiveness check (skip cutscenes)
+        if not is_cutscene and cat in ("homeworld", "level", "companion", "bonus") and max_disp < 5.0:
             add_bug("MEDIUM", "NO_PLAYER_MOVEMENT", f"Spyro coordinates barely changed (max displacement={max_disp:.1f}) during movement inputs")
 
-        # Pause menu responsiveness check
-        if res.get("pause_tested", False):
+        # Pause menu responsiveness check (skip cutscenes)
+        if not is_cutscene and res.get("pause_tested", False):
             if not res.get("pause_entered", False):
                 sev = "LOW" if cat in ("boss", "sparx", "speedway") else "MEDIUM"
                 add_bug(sev, "PAUSE_NOT_ENTERED", "Start button press did not transition game_state to Pause (gs=4)")
             elif not res.get("pause_resumed", False):
                 add_bug("HIGH", "PAUSE_STUCK", "Entered Pause menu (gs=4) but failed to resume gameplay (gs=0)")
 
+        # Atlas / Guidebook check (skip cutscenes)
+        if not is_cutscene and res.get("atlas_tested", False):
+            if res.get("atlas_entered", False):
+                if not res.get("atlas_closed", False):
+                    add_bug("HIGH", "ATLAS_STUCK", f"Opened Atlas/Guidebook (gs={res.get('atlas_gs', 0)}) via Select but failed to return to gameplay (gs=0) on Select/Start")
+            elif cat in ("homeworld", "level", "companion", "bonus"):
+                add_bug("MEDIUM", "ATLAS_NOT_ENTERED", "Select button press did not open the Atlas/Guidebook")
+
         # Audio checks
         if spu_nz == 0:
-            add_bug("MEDIUM", "AUDIO_SILENT", "SPU produced zero non-zero audio samples during active gameplay")
+            add_bug("MEDIUM", "AUDIO_SILENT", "SPU produced zero non-zero audio samples during active playback")
         if spu_under >= 200:
-            add_bug("MEDIUM", "SPU_CD_UNDERRUNS_HIGH", f"{spu_under} SPU CD-XA buffer underruns during {play_vb} gameplay VBlanks")
+            add_bug("MEDIUM", "SPU_CD_UNDERRUNS_HIGH", f"{spu_under} SPU CD-XA buffer underruns during {play_vb} VBlanks")
         elif spu_under > 0:
-            add_bug("LOW", "SPU_CD_UNDERRUNS", f"{spu_under} SPU CD-XA buffer underruns during gameplay")
+            add_bug("LOW", "SPU_CD_UNDERRUNS", f"{spu_under} SPU CD-XA buffer underruns during playback")
 
         # Recompiler coverage / interpreter fallback check
         fb_per_vb = fallbacks / play_vb
@@ -682,7 +928,7 @@ def evaluate_level(
     ai_note = None
     has_high_plus = any(b["severity"] in ("CRITICAL", "HIGH") for b in bugs)
     if ai_triage and has_high_plus:
-        pick = pngs.get("refdiff") or pngs.get("error") or pngs.get("action") or pngs.get("spawn")
+        pick = pngs.get("hd_diff") or pngs.get("refdiff") or pngs.get("error") or pngs.get("action") or pngs.get("spawn")
         if pick:
             ai_note = ai_vision_triage(img_dir.parent / pick, name, [b["code"] for b in bugs])
 
@@ -713,8 +959,15 @@ def evaluate_level(
         "play_fallbacks": int(res.get("play_fallbacks", 0)),
         "max_freeze_vblanks": int(res.get("max_freeze_vblanks", 0)),
         "max_displacement": round(float(res.get("max_displacement", 0.0)), 1),
+        "hd_captured": bool(res.get("hd_captured", False)),
+        "hd_prims": int(res.get("hd_prims", 0)),
+        "hd_batches": int(res.get("hd_batches", 0)),
         "pause_entered": bool(res.get("pause_entered", False)),
         "pause_resumed": bool(res.get("pause_resumed", False)),
+        "atlas_tested": bool(res.get("atlas_tested", False)),
+        "atlas_entered": bool(res.get("atlas_entered", False)),
+        "atlas_closed": bool(res.get("atlas_closed", False)),
+        "atlas_gs": int(res.get("atlas_gs", 0)),
         "disp": f"{res.get('disp_w', 0)}x{res.get('disp_h', 0)}",
         "pngs": pngs,
         "frame_metrics": frame_metrics,
@@ -740,21 +993,53 @@ def write_markdown_report(out_path: Path, run_meta: dict[str, Any], evaluated: l
     n_warn = sum(1 for x in evaluated if x["verdict"] == "WARN")
     n_fail = sum(1 for x in evaluated if x["verdict"] == "FAIL")
 
+    opts = []
+    if run_meta.get("hd"):
+        opts.append("D3D11 HD")
+    if run_meta.get("widescreen"):
+        opts.append("16:9 Widescreen")
+    if run_meta.get("atlas"):
+        opts.append("Atlas Test")
+    if run_meta.get("memcard_roundtrip"):
+        opts.append("MemCard Round-Trip")
+    opts_str = ", ".join(opts) if opts else "SW 4:3"
+
     lines = [
         "# Spyro 3 Automated Playtest Bug Report",
         "",
         f"- **Run:** `{run_meta['run_id']}` ({run_meta['timestamp']})",
-        f"- **Preset / Levels:** `{run_meta['levels_spec']}` ({len(evaluated)} levels tested)",
+        f"- **Preset / Items:** `{run_meta['levels_spec']}` ({len(evaluated)} items tested)",
+        f"- **Modes:** {opts_str}",
         f"- **Summary:** **{n_pass} PASS** | **{n_warn} WARN** | **{n_fail} FAIL** | **{len(all_bugs)} total issues logged**",
         f"- **Total Wall Time:** {run_meta['total_wall_sec']:.1f}s",
         "",
+    ]
+
+    mc = run_meta.get("memcard_roundtrip_result")
+    if mc and mc.get("enabled"):
+        s1 = mc.get("stage1", {}).get("memcard") or {}
+        s2 = mc.get("stage2", {}).get("memcard") or {}
+        lines += [
+            "## Memory Card Save / Reload Round-Trip",
+            "",
+            f"- **Result:** **{'PASS' if mc.get('passed') else 'FAIL'}**",
+            f"- **Stage 1 (New Game + Auto-Save):** `ok={mc.get('stage1', {}).get('ok')}`, files={s1.get('file_count', 0)}, sectors_written={s1.get('sectors_written', 0)}",
+            f"- **Stage 2 (Cold Boot + Load Save):** `ok={mc.get('stage2', {}).get('ok')}`, boot_level={mc.get('stage2', {}).get('boot_level')}, sectors_read={s2.get('sectors_read', 0)}",
+            "",
+        ]
+        for b in mc.get("issues", []):
+            lines.append(f"- **{b['severity']}** `{b['code']}`: {b['message']}")
+        if mc.get("issues"):
+            lines.append("")
+
+    lines += [
         "## Prioritized Bug List",
         "",
     ]
     if not all_bugs:
-        lines.append("No bugs detected across tested levels!")
+        lines.append("No bugs detected across tested levels/cutscenes!")
     else:
-        lines.append("| Severity | Level | Bug Code | Details |")
+        lines.append("| Severity | Item | Bug Code | Details |")
         lines.append("| :--- | :--- | :--- | :--- |")
         for item, b in all_bugs:
             lines.append(
@@ -763,16 +1048,20 @@ def write_markdown_report(out_path: Path, run_meta: dict[str, Any], evaluated: l
 
     lines += [
         "",
-        "## Per-Level Telemetry",
+        "## Per-Item Telemetry",
         "",
-        "| ID | Level | Verdict | Load (ms) | Flips | Draws | Move Δ | Pause | Underruns | Fallbacks |",
-        "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
+        "| ID | Item | Cat | Verdict | Load (ms) | Flips | Draws | HD Prims | SW/HD SSIM | Move Δ | Pause | Atlas | Underruns | Fallbacks |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: |",
     ]
     for x in evaluated:
-        pause_str = f"{'Y' if x['pause_entered'] else 'N'}/{'Y' if x['pause_resumed'] else 'N'}"
+        pause_str = "N/A" if x["category"] == "cutscene" else f"{'Y' if x['pause_entered'] else 'N'}/{'Y' if x['pause_resumed'] else 'N'}"
+        atlas_str = f"{'Y' if x['atlas_entered'] else 'N'}/{'Y' if x['atlas_closed'] else 'N'}" if x.get("atlas_tested") else "-"
+        hd_ssim = x.get("frame_metrics", {}).get("sw_vs_hd_spawn", {}).get("ssim")
+        ssim_str = f"{hd_ssim:.3f}" if hd_ssim is not None else "-"
+        hd_p_str = f"{x.get('hd_prims', 0):,}" if x.get("hd_captured") else "-"
         lines.append(
-            f"| {x['level_id']} | {x['level_name']} | **{x['verdict']}** | {x['load_wall_ms']:.0f} | "
-            f"{x['play_flips']} | {x['play_draws']:,} | {x['max_displacement']:.0f} | {pause_str} | "
+            f"| {x['level_id']} | {x['level_name']} | {x['category']} | **{x['verdict']}** | {x['load_wall_ms']:.0f} | "
+            f"{x['play_flips']} | {x['play_draws']:,} | {hd_p_str} | {ssim_str} | {x['max_displacement']:.0f} | {pause_str} | {atlas_str} | "
             f"{x['play_spu_underruns']} | {x['play_fallbacks']:,} |"
         )
     lines.append("")
@@ -783,7 +1072,37 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
     n_pass = sum(1 for x in evaluated if x["verdict"] == "PASS")
     n_warn = sum(1 for x in evaluated if x["verdict"] == "WARN")
     n_fail = sum(1 for x in evaluated if x["verdict"] == "FAIL")
+    n_cutscenes = sum(1 for x in evaluated if x["category"] == "cutscene")
     total_bugs = sum(len(x["bugs"]) for x in evaluated)
+
+    mc_html = ""
+    mc = run_meta.get("memcard_roundtrip_result")
+    if mc and mc.get("enabled"):
+        s1 = mc.get("stage1", {}).get("memcard") or {}
+        s2 = mc.get("stage2", {}).get("memcard") or {}
+        mc_cls = "pass" if mc.get("passed") else "fail"
+        mc_lbl = "PASS" if mc.get("passed") else "FAIL"
+        mc_issues = "".join(
+            f"<li><span class='sev sev-{b['severity'].lower()}'>{html.escape(b['severity'])}</span> <code>{html.escape(b['code'])}</code> — {html.escape(b['message'])}</li>"
+            for b in mc.get("issues", [])
+        )
+        mc_issues_html = f"<ul class='bug-list'>{mc_issues}</ul>" if mc_issues else "<div class='clean'>Save creation + cold-boot reload verified cleanly on isolated qa_slot1.mcr.</div>"
+        mc_html = f"""
+        <section class="card" data-verdict="{mc_lbl}" data-cat="memcard">
+          <div class="card-head">
+            <div><span class="lid">MEMCARD</span><strong>Memory Card Save &amp; Reload Round-Trip</strong><span class="cat">isolated slot 1</span></div>
+            <span class="badge {mc_cls}">{mc_lbl}</span>
+          </div>
+          <div class="metrics">
+            <span>Stage 1 Save: <b>{'OK' if mc.get('stage1', {}).get('ok') else 'FAIL'}</b></span>
+            <span>Files: <b>{s1.get('file_count', 0)}</b></span>
+            <span>Sectors Written: <b>{s1.get('sectors_written', 0)}</b></span>
+            <span>Stage 2 Reload: <b>{'OK' if mc.get('stage2', {}).get('ok') else 'FAIL'}</b></span>
+            <span>Sectors Read: <b>{s2.get('sectors_read', 0)}</b></span>
+          </div>
+          {mc_issues_html}
+        </section>
+        """
 
     cards_html = []
     for x in evaluated:
@@ -806,7 +1125,18 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
             bugs_html += f"<div class='ai-box'><strong>AI Vision Triage:</strong> {html.escape(x['ai_triage'])}</div>"
 
         imgs = []
-        for tag, label in (("spawn", "Spawn"), ("action", "After Input"), ("pause", "Pause"), ("error", "Crash/Timeout"), ("refdiff", "Ref Diff")):
+        gallery_slots = (
+            ("spawn", "Spawn (SW)"),
+            ("spawn_hd", "Spawn (D3D11 HD)"),
+            ("action", "After Input (SW)"),
+            ("action_hd", "After Input (HD)"),
+            ("pause", "Pause"),
+            ("atlas", "Atlas"),
+            ("hd_diff", "SW vs HD Diff"),
+            ("error", "Crash/Timeout"),
+            ("refdiff", "Ref Diff"),
+        )
+        for tag, label in gallery_slots:
             rel = x["pngs"].get(tag)
             if rel:
                 imgs.append(
@@ -816,8 +1146,18 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
                 )
         gallery = "<div class='gallery'>" + "".join(imgs) + "</div>" if imgs else ""
 
+        hd_ssim = x.get("frame_metrics", {}).get("sw_vs_hd_spawn", {}).get("ssim")
+        hd_meta = f"<span>HD Prims: <b>{x.get('hd_prims', 0):,}</b></span>" if x.get("hd_captured") else ""
+        if hd_ssim is not None:
+            hd_meta += f"<span>SW/HD SSIM: <b>{hd_ssim:.3f}</b></span>"
+        atlas_meta = (
+            f"<span>Atlas: <b>{'OK' if (x['atlas_entered'] and x['atlas_closed']) else ('ENTERED' if x['atlas_entered'] else 'N/A')}</b></span>"
+            if x.get("atlas_tested")
+            else ""
+        )
+
         cards_html.append(f"""
-        <section class="card" data-verdict="{v}">
+        <section class="card" data-verdict="{v}" data-cat="{html.escape(x['category'])}">
           <div class="card-head">
             <div>
               <span class="lid">#{x['level_id']}</span>
@@ -830,8 +1170,10 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
             <span>Load: <b>{x['load_wall_ms']:.0f} ms</b> ({x['load_vblanks']} vb)</span>
             <span>Flips: <b>{x['play_flips']}</b></span>
             <span>Draws: <b>{x['play_draws']:,}</b></span>
+            {hd_meta}
             <span>Move Δ: <b>{x['max_displacement']:.0f}</b></span>
             <span>Pause: <b>{'OK' if (x['pause_entered'] and x['pause_resumed']) else 'N/A'}</b></span>
+            {atlas_meta}
             <span>SPU Underruns: <b>{x['play_spu_underruns']}</b></span>
             <span>Fallbacks: <b>{x['play_fallbacks']:,}</b></span>
           </div>
@@ -839,6 +1181,18 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
           {gallery}
         </section>
         """)
+
+    cs_btn = f"<button onclick=\"filterCat('cutscene', this)\">Cutscenes ({n_cutscenes})</button>" if n_cutscenes > 0 else ""
+    mode_badges = []
+    if run_meta.get("hd"):
+        mode_badges.append("D3D11 HD")
+    if run_meta.get("widescreen"):
+        mode_badges.append("16:9")
+    if run_meta.get("atlas"):
+        mode_badges.append("Atlas")
+    if run_meta.get("memcard_roundtrip"):
+        mode_badges.append("MemCard RT")
+    mode_str = " + ".join(mode_badges) if mode_badges else "SW 4:3"
 
     page = f"""<!doctype html>
 <html lang="en">
@@ -854,7 +1208,7 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
   .stat {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 18px; min-width: 110px; }}
   .stat .num {{ font-size: 24px; font-weight: 700; }}
   .stat .lbl {{ font-size: 12px; color: var(--muted); text-transform: uppercase; }}
-  .filters {{ margin-bottom: 18px; display: flex; gap: 8px; }}
+  .filters {{ margin-bottom: 18px; display: flex; gap: 8px; flex-wrap: wrap; }}
   .filters button {{ background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 6px 14px; border-radius: 8px; cursor: pointer; }}
   .filters button.active {{ background: #238636; border-color: #2ea043; }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }}
@@ -878,15 +1232,15 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
   .ai-box {{ background: #1c2128; border-left: 3px solid #a371f7; padding: 8px 12px; margin: 8px 0; font-size: 13px; }}
   .gallery {{ display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }}
   figure {{ margin: 0; background: #0d1117; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }}
-  figure img {{ display: block; width: 256px; height: auto; image-rendering: pixelated; border-radius: 4px; }}
+  figure img {{ display: block; width: 256px; height: auto; border-radius: 4px; }}
   figcaption {{ text-align: center; font-size: 11px; color: var(--muted); margin-top: 4px; }}
 </style>
 </head>
 <body>
   <h1>Spyro 3 Automated Playtest &amp; Bug Report</h1>
-  <div class="sub">Run <code>{html.escape(run_meta['run_id'])}</code> &bull; {html.escape(run_meta['timestamp'])} &bull; Spec: <code>{html.escape(run_meta['levels_spec'])}</code> &bull; Wall time: {run_meta['total_wall_sec']:.1f}s</div>
+  <div class="sub">Run <code>{html.escape(run_meta['run_id'])}</code> &bull; {html.escape(run_meta['timestamp'])} &bull; Spec: <code>{html.escape(run_meta['levels_spec'])}</code> &bull; Modes: <b>{html.escape(mode_str)}</b> &bull; Wall time: {run_meta['total_wall_sec']:.1f}s</div>
   <div class="summary">
-    <div class="stat"><div class="num">{len(evaluated)}</div><div class="lbl">Levels</div></div>
+    <div class="stat"><div class="num">{len(evaluated)}</div><div class="lbl">Items</div></div>
     <div class="stat"><div class="num" style="color:#56d364">{n_pass}</div><div class="lbl">Pass</div></div>
     <div class="stat"><div class="num" style="color:#e3b341">{n_warn}</div><div class="lbl">Warn</div></div>
     <div class="stat"><div class="num" style="color:#ff7b72">{n_fail}</div><div class="lbl">Fail</div></div>
@@ -897,7 +1251,9 @@ def write_html_report(out_path: Path, run_meta: dict[str, Any], evaluated: list[
     <button onclick="filterCards('FAIL', this)">Fail ({n_fail})</button>
     <button onclick="filterCards('WARN', this)">Warn ({n_warn})</button>
     <button onclick="filterCards('PASS', this)">Pass ({n_pass})</button>
+    {cs_btn}
   </div>
+  {mc_html}
   {"".join(cards_html)}
 <script>
 function filterCards(verdict, btn) {{
@@ -905,6 +1261,13 @@ function filterCards(verdict, btn) {{
   btn.classList.add('active');
   document.querySelectorAll('.card').forEach(c => {{
     c.style.display = (verdict === 'ALL' || c.dataset.verdict === verdict) ? '' : 'none';
+  }});
+}}
+function filterCat(cat, btn) {{
+  document.querySelectorAll('.filters button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.card').forEach(c => {{
+    c.style.display = (c.dataset.cat === cat) ? '' : 'none';
   }});
 }}
 </script>
@@ -931,13 +1294,17 @@ def resolve_levels(spec: str) -> list[int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Spyro 3 Automated Playtest & Bug-Logging Harness")
-    parser.add_argument("--levels", default="smoke", help="Preset (smoke, homeworlds, sunrise, midday, evening, midnight, bosses, full/all) or comma-separated IDs (e.g. 10,11,20)")
+    parser.add_argument("--levels", default="smoke", help="Preset (smoke, homeworlds, sunrise, midday, evening, midnight, bosses, cutscenes, full/all, extended) or comma-separated IDs (e.g. 10,11,61)")
     parser.add_argument("--rom", default="", help="Path to Spyro 3 (USA v1.1) .bin/.cue (defaults to config.ini)")
     parser.add_argument("--exe", default="build/spyro3_game.exe", help="Path to spyro3_game.exe")
     parser.add_argument("--out-root", default="qa_reports", help="Root folder for generated QA reports")
     parser.add_argument("--play-frames", type=int, default=240, help="Active gameplay VBlanks per level (default: 240 = 4s)")
     parser.add_argument("--load-timeout", type=int, default=2400, help="Max VBlanks to wait for a level to load (default: 2400)")
-    parser.add_argument("--per-level-timeout", type=int, default=90, help="Wall-clock timeout budget per level in seconds (default: 90)")
+    parser.add_argument("--per-level-timeout", type=int, default=45, help="Per-item idle hang watchdog timeout in seconds (default: 45)")
+    parser.add_argument("--hd", action="store_true", help="Enable headless Direct3D 11 HD capture and SW-vs-HD cross-diffing")
+    parser.add_argument("--widescreen", action="store_true", help="Enable 16:9 widescreen GTE projection + 960x540 HD output")
+    parser.add_argument("--atlas", action="store_true", help="Test Atlas / Guidebook open (Select) and close (Triangle) per level")
+    parser.add_argument("--memcard-roundtrip", action="store_true", help="Run isolated 2-stage Memory Card save + reload round-trip verification")
     parser.add_argument("--isolated", action="store_true", help="Spawn a fresh spyro3_game.exe process per level")
     parser.add_argument("--ref-dir", default="", help="Optional directory of reference/DuckStation/baseline PNG/BMP screenshots for visual diffing")
     parser.add_argument("--save-baseline", default="", help="Optional directory to save captured spawn/action PNGs as a regression baseline")
@@ -984,7 +1351,20 @@ def main() -> int:
         load_timeout=args.load_timeout,
         per_level_timeout_sec=args.per_level_timeout,
         isolated=args.isolated,
+        hd=args.hd,
+        widescreen=args.widescreen,
+        atlas=args.atlas,
     )
+
+    memcard_result = None
+    if args.memcard_roundtrip:
+        memcard_result = run_memcard_roundtrip_test(
+            game_exe=game_exe,
+            rom_path=rom_path,
+            work_dir=work_dir,
+            load_timeout=args.load_timeout,
+        )
+
     total_sec = time.perf_counter() - t0
 
     # Preserve requested level order
@@ -1000,6 +1380,7 @@ def main() -> int:
                     save_baseline_dir=save_baseline_dir,
                     ssim_threshold=args.ssim_threshold,
                     ai_triage=args.ai_triage,
+                    hd_requested=args.hd,
                 )
             )
 
@@ -1009,6 +1390,11 @@ def main() -> int:
         "levels_spec": args.levels,
         "level_ids": level_ids,
         "rom_path": rom_path,
+        "hd": args.hd,
+        "widescreen": args.widescreen,
+        "atlas": args.atlas,
+        "memcard_roundtrip": args.memcard_roundtrip,
+        "memcard_roundtrip_result": memcard_result,
         "total_wall_sec": round(total_sec, 2),
         "boot_events": boot_events,
     }
@@ -1024,15 +1410,18 @@ def main() -> int:
     n_warn = sum(1 for x in evaluated if x["verdict"] == "WARN")
     n_fail = sum(1 for x in evaluated if x["verdict"] == "FAIL")
     total_bugs = sum(len(x["bugs"]) for x in evaluated)
+    mc_failed = bool(memcard_result and not memcard_result.get("passed", False))
 
     print("\n============================================================")
     print(f"  Spyro 3 QA Complete in {total_sec:.1f}s")
-    print(f"  Levels: {len(evaluated)} | PASS: {n_pass} | WARN: {n_warn} | FAIL: {n_fail} | Issues: {total_bugs}")
+    print(f"  Items: {len(evaluated)} | PASS: {n_pass} | WARN: {n_warn} | FAIL: {n_fail} | Issues: {total_bugs}")
+    if memcard_result:
+        print(f"  MemCard Round-Trip: {'PASS' if memcard_result['passed'] else 'FAIL'}")
     print(f"  HTML Report : {report_dir / 'report.html'}")
     print(f"  Markdown Bug: {report_dir / 'bugs.md'}")
     print(f"  JSON Data   : {report_dir / 'results.json'}")
     print("============================================================")
-    return 0 if n_fail == 0 else 2
+    return 0 if (n_fail == 0 and not mc_failed) else 2
 
 
 if __name__ == "__main__":

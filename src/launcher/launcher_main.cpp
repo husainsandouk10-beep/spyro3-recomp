@@ -11,6 +11,8 @@
 #define NOMINMAX
 #endif
 
+#include "common/disc_verify.hpp"
+
 #include <windows.h>
 #ifdef DrawText
 #undef DrawText
@@ -222,6 +224,8 @@ public:
     bool create(HINSTANCE hinst, const std::string& initial_rom = {}) {
         hinst_ = hinst;
         root_ = detect_project_root();
+        // The portable release ships only the pre-built game; Rebuild needs the source tree + build tools.
+        has_source_tree_ = fs::exists(root_ / "build.ps1") && fs::exists(root_ / "CMakeLists.txt");
         cfg_path_ = root_ / "config.ini";
         cfg_ = load_config(cfg_path_);
 
@@ -407,26 +411,13 @@ private:
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
 
-        const fs::path recomp_exe = find_recomp_exe();
-        if (recomp_exe.empty()) {
-            // Recompiler isn't built yet — mark as ready to verify during Build & Play!
-            std::lock_guard<std::mutex> lk(mu_);
-            rom_status_ = RomStatus::Verified;
-            rom_msg_ = "ROM selected (will verify SHA-256 on launch)";
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-
         busy_.store(true);
-        worker_ = std::thread([this, path, recomp_exe]() {
-            std::string first_err;
-            const std::wstring cmd = L"\"" + recomp_exe.wstring() + L"\" verify \"" + utf8_to_wide(path) + L"\"";
-            const int rc = run_command_captured(cmd, root_, [&](const std::string& line) {
-                append_log(line);
-                if (first_err.empty() && line.find("FAILED") != std::string::npos) {
-                    first_err = line;
-                }
-            });
+        worker_ = std::thread([this, path]() {
+            // SHA-256 check of SCUS_944.67 + WAD.WAD/SPEECH.STR presence, done in-process.
+            const spyro3::DiscVerifyResult vr = spyro3::verify_spyro3_disc(fs::path(utf8_to_wide(path)));
+            for (const auto& line : vr.lines) append_log(line);
+            const std::string first_err = (!vr.ok() && !vr.lines.empty()) ? vr.lines.front() : std::string();
+            const int rc = vr.code;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (rc == 0) {
@@ -492,13 +483,13 @@ private:
                 }
             }
 
-            // Step 2: Verify ROM (instant SHA-256 check whenever spyro3_recomp.exe is present)
-            if (!recomp_exe.empty() && (need_gen || rom_status_ != RomStatus::Verified)) {
+            // Step 2: Verify ROM (in-process SHA-256 check of SCUS_944.67)
+            if (need_gen || rom_status_ != RomStatus::Verified) {
                 set_status("Verifying Spyro 3 disc image (SHA-256)...", 0.30f);
                 append_log("--- Verifying ROM ---");
-                const std::wstring cmd = L"\"" + recomp_exe.wstring() + L"\" verify \"" + utf8_to_wide(rom) + L"\"";
-                const int rc = run_command_captured(cmd, root_, [&](const std::string& l) { append_log(l); });
-                if (rc != 0) {
+                const spyro3::DiscVerifyResult vr = spyro3::verify_spyro3_disc(fs::path(utf8_to_wide(rom)));
+                for (const auto& l : vr.lines) append_log(l);
+                if (!vr.ok()) {
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         rom_status_ = RomStatus::Invalid;
@@ -555,12 +546,25 @@ private:
             if (CreateProcessW(nullptr, launch_cmd.data(), nullptr, nullptr, FALSE,
                                CREATE_NO_WINDOW, nullptr, root_.wstring().c_str(), &si, &pi)) {
                 WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD game_rc = 0;
+                GetExitCodeProcess(pi.hProcess, &game_rc);
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
                 // Reload config.ini in case user toggled F1/F2/F11 in-game!
                 cfg_ = load_config(cfg_path_);
-                append_log("Spyro 3 closed cleanly.");
-                set_status("Ready to play!", 1.0f);
+                if (game_rc == 0) {
+                    append_log("Spyro 3 closed normally.");
+                    set_status("Ready to play!", 1.0f);
+                } else {
+                    const char* why = (game_rc == 1) ? "could not load the disc image"
+                                    : (game_rc == 2) ? "stopped because of an internal error"
+                                    : (game_rc == 3) ? "crashed" : "exited with an error";
+                    append_log("[ERROR] Spyro 3 " + std::string(why) + " (exit code " + std::to_string(game_rc) + ").");
+                    if (game_rc == 2 || game_rc == 3) {
+                        append_log("See the [FATAL] line in logs/latest_session.log and logs/crash_screen.bmp (Open Logs).");
+                    }
+                    set_status("Spyro 3 " + std::string(why) + " (exit code " + std::to_string(game_rc) + ") - see Open Logs", 0.0f);
+                }
             } else {
                 fail("Could not launch spyro3_game.exe.");
                 return;
@@ -618,7 +622,9 @@ private:
 
         // Bottom bar buttons
         buttons_.push_back({ButtonId::ToggleControls, { 36.0f, 522.0f, 156.0f, 566.0f}});
-        buttons_.push_back({ButtonId::Rebuild,        {168.0f, 522.0f, 288.0f, 566.0f}});
+        if (has_source_tree_) {
+            buttons_.push_back({ButtonId::Rebuild,    {168.0f, 522.0f, 288.0f, 566.0f}});
+        }
         buttons_.push_back({ButtonId::PrimaryPlay,    {564.0f, 520.0f, 844.0f, 568.0f}});
     }
 
@@ -868,8 +874,10 @@ private:
 
             // Controls button
             draw_seg_button({36, 522, 156, 566}, L"Controls", false, hovered_ == ButtonId::ToggleControls);
-            // Rebuild button
-            draw_seg_button({168, 522, 288, 566}, L"Rebuild", false, !is_busy && hovered_ == ButtonId::Rebuild);
+            // Rebuild button (source checkouts only; hidden in the portable release)
+            if (has_source_tree_) {
+                draw_seg_button({168, 522, 288, 566}, L"Rebuild", false, !is_busy && hovered_ == ButtonId::Rebuild);
+            }
 
             // Primary Play / Build & Play button
             const RectF pb{564, 520, 844, 568};
@@ -1041,6 +1049,7 @@ private:
     ButtonId hovered_ = ButtonId::None;
     bool drag_hover_ = false;
     bool show_controls_ = false;
+    bool has_source_tree_ = false;
 
     std::mutex mu_;
     RomStatus rom_status_ = RomStatus::Unset;
@@ -1052,7 +1061,7 @@ private:
     std::thread worker_;
 };
 
-constexpr const char* kBuildVersion = "v0.1.0-alpha";
+constexpr const char* kBuildVersion = "v0.1.1-alpha";
 
 void write_stdout_line(const std::string& line) {
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1109,13 +1118,9 @@ int run_headless_prepare(const fs::path& root, const std::string& game_rom, cons
     // Step 2: Verify ROM (SHA-256 of SCUS_944.67 v1.1 + WAD.WAD + SPEECH.STR)
     write_stdout_line("progress 0.30 Verifying Spyro 3 (USA v1.1) disc image...");
     {
-        const std::wstring cmd = L"\"" + recomp_exe.wstring() + L"\" verify \"" + utf8_to_wide(game_rom) + L"\"";
-        std::string fail_reason;
-        const int rc = run_command_captured(cmd, root, [&](const std::string& l) {
-            write_stdout_line(l);
-            if (fail_reason.empty() && l.find("FAILED") != std::string::npos) fail_reason = l;
-        });
-        if (rc != 0) {
+        const spyro3::DiscVerifyResult vr = spyro3::verify_spyro3_disc(fs::path(utf8_to_wide(game_rom)));
+        for (const auto& l : vr.lines) write_stdout_line(l);
+        if (!vr.ok()) {
             write_stdout_line("wrong-input game Please select Spyro: Year of the Dragon (USA, v1.1 / Rev 1) .bin or .cue (SCUS-94467).");
             return 2;
         }
